@@ -1622,6 +1622,8 @@ export function Chat(props: {
   onRemind: (until: number | null, from?: RemindFrom) => void;
   onRemindCustom: () => void;
   onShell: () => void;
+  /** The side panel offers the terminal (developer view): the ⋯ menu then leaves it out. */
+  shellInPanel?: boolean;
   onOpenClaude: () => void;
   onTogglePanel: () => void;
   onExport?: () => void;
@@ -2176,6 +2178,8 @@ export function Chat(props: {
   const voice = useVoice(toBox);
   const dictation = useDictationBox(task.id, composerRef, setDraft);
   const liveText = [dictation.preview, voice.live].map((s) => s.trim()).filter(Boolean).join(" ");
+  // Only files, and an upload failed: they are back in the box, the error shows (#2971).
+  const notSent = (e: Error) => flashNote(tr("Not sent: {error}", { error: e.message }));
   const sendDictated = (take: Dictated) => {
     const typed = withQuote(draft.trim(), quote);
     // The reply box stays open for the next message (esc leaves it), unless the reply decided a waiting task (App's `decided` closes it).
@@ -2185,7 +2189,7 @@ export function Chat(props: {
     scroll.follow();
     const mode = asking ? "wait" : "continue";
     const askId = asking ? undefined : focused?.id;
-    deferSend(files, typed, (t, full) => props.onDictated(take, t, mode, askId, full));
+    deferSend(files, typed, (t, full) => props.onDictated(take, t, mode, askId, full), notSent);
   };
   const voiceRef = useRef(voice);
   voiceRef.current = voice;
@@ -2250,9 +2254,9 @@ export function Chat(props: {
     scroll.follow();
     // A question (Q) only gets an answer: the task stays where it is. Else the reply answers the focused card, never
     // silently the newest one.
-    if (asking) return deferSend(files, typed, (t, full) => void props.onReply(t, "wait", undefined, full));
+    if (asking) return deferSend(files, typed, (t, full) => void props.onReply(t, "wait", undefined, full), notSent);
     const askId = command ? undefined : focused?.id;
-    deferSend(files, typed, (t, full) => void props.onReply(t, "continue", askId, full));
+    deferSend(files, typed, (t, full) => void props.onReply(t, "continue", askId, full), notSent);
   };
 
   const sendRef = useRef(send);
@@ -2837,11 +2841,6 @@ export function Chat(props: {
               </Button>
             )}
             {laterArchive("")}
-            {props.onServerBrowser && (
-              <IconButton onClick={props.onServerBrowser} tip={tr("Server browser · ⇧B")} label={tr("Server browser")}>
-                <I.server />
-              </IconButton>
-            )}
           </div>
           {/* Details and the side panel take turns in the right column: both buttons always show (also in a narrow header). */}
           <div className="panel-toggles">
@@ -2875,18 +2874,18 @@ export function Chat(props: {
                 run: props.onArchive,
                 off: !canDo(task, task.status === "archived" ? "unarchive" : "archive"),
               },
-              { icon: I.panel, label: props.panelOpen ? tr("Hide details") : tr("Details: folder, model, files"), keys: "⌘\\", run: props.onTogglePanel },
               ...(props.onToggleSidePanel ? [{ icon: I.sidePanel, label: props.sidePanelOpen ? tr("Hide the side panel") : tr("Side panel: preview, changes, files, terminal"), keys: "⇧⌘\\", run: props.onToggleSidePanel }] : []),
-              // An incognito task has no folder on the server: no terminal, no CLI TUI (server/incognito.ts).
+              // Details (the header's button), the server browser and, in the developer view, the terminal are in the side
+              // panel's tools, not repeated here. An incognito task has no folder on the server: no terminal, no CLI TUI
+              // (server/incognito.ts).
               ...(!task.incognito
                 ? [
-                    { icon: I.terminal, label: tr("Terminal in the task folder"), keys: "T", run: props.onShell, off: !canDo(task, "terminal") },
+                    ...(!props.shellInPanel ? [{ icon: I.terminal, label: tr("Terminal in the task folder"), keys: "T", run: props.onShell, off: !canDo(task, "terminal") }] : []),
                     ...(providerCliName(task.provider)
                       ? [{ icon: I.code, label: tr("Open in {cli}", { cli: providerCliName(task.provider)! }), hint: tr("stops the background run"), run: props.onOpenClaude, off: !canDo(task, "open-claude") }]
                       : []),
                   ]
                 : []),
-              ...(props.onServerBrowser ? [{ icon: I.globe, label: tr("Server browser"), keys: "⇧B", run: props.onServerBrowser }] : []),
               ...(props.onExport ? [{ icon: I.download, label: tr("Export as Markdown"), keys: "M", run: props.onExport }] : []),
               { icon: I.pencil, label: tr("Rename"), run: () => setRenaming(true), off: !canDo(task, "rename") },
             ]}
@@ -2978,6 +2977,10 @@ export function Chat(props: {
                   ? tr("No AI model is connected yet. Connect one (a Claude account, Codex, OpenRouter or a local model), then reply to go on.")
                   : task.limitLogin
                   ? tr("The Claude login expired. Sign in again (or switch the account), then reply to go on.")
+                  : task.limitRemoved
+                  ? tr("{provider} was removed. Pick another model to go on.", { provider: task.limitRemoved })
+                  : task.limitFailed
+                  ? tr("{provider} could not finish the turn. Taskdesk goes on when another subscription has room.", { provider: task.limitFailed })
                   : creditOffers.length > 0
                     ? tr("Usage limit reached on all resetting providers. Continue with a credit-based provider or switch account.")
                     : task.limitSignedOut && task.incognito && task.provider && task.provider !== "claude"

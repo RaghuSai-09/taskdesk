@@ -145,10 +145,11 @@ export type Task = {
   commands?: SessionCommand[];
   /** Set while the task waits for the usage limit (pending 'limit'). */
   limitResetsAt?: number | null;
+  /** Providers that failed a turn of this task, skipped by every automatic move: until a time after an error that can
+   * pass, null (for good) after one that cannot or in the failed-turn wait, until a turn runs there again. */
+  providerRetryAt?: Record<string, number | null> | null;
   /** The Claude model this task ran on before it moved to another provider because of a usage limit: it goes back to
    * it as soon as a Claude account has room again (returnFromLimit in runner.ts). A model the person picks later clears it. */
-  /** Per-task cool-down after a provider failed to run a turn. */
-  providerRetryAt?: Record<string, number> | null;
   limitFrom?: { provider: string; model: string; until?: number } | null;
   /** Automatic model routing (modelroute.ts): on while set. A model the person picks by hand clears it. */
   route?: Route | null;
@@ -158,6 +159,10 @@ export type Task = {
   limitNoModel?: boolean | null;
   /** The wait is for another provider's sign-in (Codex, Antigravity, an ACP agent): signed out, not out of quota. */
   limitSignedOut?: boolean | null;
+  /** The wait follows a failed turn (settleTurn): the name of the provider that could not finish it, for the banner. */
+  limitFailed?: string | null;
+  /** The task's provider was removed in Settings (#1369): its id, the only name left, for the banner. */
+  limitRemoved?: string | null;
   /** On the person's Mac: since when the task waits for the Mac to connect again (runner.ts `waitForMac`). */
   macWait?: number | null;
   /** Server first, then the person's computer (placement.ts): the turn a person's message started waits for room on
@@ -675,8 +680,11 @@ export function updateTask(id: string, patch: Partial<Task>): Task | undefined {
   task.viewAt ??= task.updatedAt;
   // A result or an error that comes while a reminder is set ends the reminder:
   // the task needs the person now. One that was already there when it was put away keeps it in Later.
+  // A done report keeps a reminder with a follow-up for the agent (remindThen.reply, e.g. its own "try again in 1 h"):
+  // the agent wakes up as planned then, the person is not needed.
   const result = (p: Task['pending'] | undefined) => p === 'done' || p === 'error';
-  if ('pending' in patch && result(patch.pending) && !result(task.pending) && task.remindAt && task.remindAt > now && !('remindAt' in patch)) patch = { ...patch, remindAt: null };
+  const followUp = patch.pending === 'done' && !!task.remindThen?.reply && !('remindThen' in patch);
+  if ('pending' in patch && result(patch.pending) && !result(task.pending) && task.remindAt && task.remindAt > now && !('remindAt' in patch) && !followUp) patch = { ...patch, remindAt: null };
   if (Array.isArray(patch.commands) && patch.commands.length) patch = { ...patch, commands: intern(patch.commands) };
   Object.assign(task, patch, { updatedAt: now });
   if (typeof patch.sessionId === 'string' && patch.sessionId) rememberOwnSession(patch.sessionId);

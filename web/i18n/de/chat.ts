@@ -237,6 +237,9 @@ export const DE_CHAT: Record<string, string> = {
     '{provider} hat sein Nutzungslimit erreicht. Wechsle Konto oder Anbieter, dann geht die Aufgabe weiter.',
   'The Claude account hit its usage limit. Switch the account and the task goes on.':
     'Das Claude-Konto hat sein Nutzungslimit erreicht. Wechsle das Konto, dann geht die Aufgabe weiter.',
+  '{provider} could not finish the turn. Taskdesk goes on when another subscription has room.':
+    '{provider} konnte den Durchgang nicht beenden. Taskdesk macht weiter, sobald ein anderes Abo Luft hat.',
+  '{provider} was removed. Pick another model to go on.': '{provider} wurde entfernt. Wähle ein anderes Modell, um weiterzumachen.',
   'Switched to {name}': 'Gewechselt zu {name}',
   'Switching to {name}…': 'Wechsle zu {name}…',
   'Continue on {name}': 'Mit {name} weitermachen',
@@ -372,6 +375,8 @@ export const DE_CHAT: Record<string, string> = {
   // Attachments (Attach.tsx)
   'Pasted image': 'Eingefügtes Bild',
   'Uploading…': 'Wird hochgeladen…',
+  'Upload failed': 'Hochladen fehlgeschlagen',
+  'Upload failed: {name}': 'Hochladen fehlgeschlagen: {name}',
   'Element from the preview: {selector}': 'Element aus der Vorschau: {selector}',
   'Open the screenshot of {selector}': 'Screenshot von {selector} öffnen',
   'Area in {name}': 'Bereich in {name}',

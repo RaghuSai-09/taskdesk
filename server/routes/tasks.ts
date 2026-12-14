@@ -47,7 +47,7 @@ import { purgeBox, purgeTaskTmp, runAs, stopRunAs, tmpKeyForTask, unitForTask, w
 import { boxFor, incognitoAvailable, incognitoEngineProblem, INCOGNITO_ONLY_HERE } from '../incognito.ts';
 import { keepSeparate, keepTogether, mergeMessage, proposeMacMove } from '../streams.ts';
 import { MAC_PLACE } from '../macplace.ts';
-import { AUTO_FOLDER, aboutFolder, defaultFolderOf, facts, makeRepo, projectsRoot, readChoice, rules, within, type Candidate, type FolderChoice } from '../folderpick.ts';
+import { AUTO_FOLDER, aboutFolder, defaultFolderOf, facts, makeRepo, mergeFolderCandidates, projectsRoot, promptFolders, readChoice, rules, within, type Candidate, type FolderChoice } from '../folderpick.ts';
 import os from 'node:os';
 import { CHAT_WINDOW, FULL_WINDOW, compactWindow } from '../env.ts';
 import { SLASH_OUT, slashOutput, type SlashData, type SlashOutName } from '../slashout.ts';
@@ -153,10 +153,23 @@ export async function openSideChat(ctx: Ctx, task: Task, p: { title?: string; br
   const next = createTask({ prompt: brief, cwd: main.cwd, provider: m.want, model: m.model, title, place: main.place, sideOf: main.id, ...(m.routed ? { route: { pick: 'pending' } as const } : {}), ...origin(ctx, main.owner) });
   // The agent hears what it is with its first message, also when the person writes that one.
   updateTask(next.id, { notes: [`[Taskdesk: this is a side chat of the task “${main.title}” (${main.id}), in the same folder. Its chat has the background: read it with the Taskdesk API (api GET /api/tasks/${main.id}/events) when you need it. Do only this side chat's part; other side chats and the main chat may work in the same checkout at the same time.]`] });
-  if (brief) void sendAs(ctx, next.id, brief, 'continue');
-  else updateTask(next.id, { status: 'input', pending: null });
+  if (brief) {
+    void sendAs(ctx, next.id, brief, 'continue');
+    void summarize(next.id);
+  } else updateTask(next.id, { status: 'input', pending: null });
   activity(main.id, 'split', 'Side chat opened', { ref: refOf(next.id) });
   return { newTaskId: next.id };
+}
+
+/**
+ * An empty side chat's first message is its text, like a new task's (firsttitle.ts): the placeholder "Side chat N"
+ * becomes the start of the message, then `summarize` names it. A title given at opening stays.
+ */
+function sideFirstMessage(task: Task, typed: string, voiceId?: string) {
+  if (!task.sideOf || task.prompt || task.title === VOICE_TITLE) return;
+  const placeholder = /^Side chat \d+$/.test(task.title);
+  updateTask(task.id, { prompt: typed, ...(placeholder ? { title: typed ? promptTitle(typed) : VOICE_TITLE } : {}) });
+  void (voiceId ? voicePrompt(task.id, typed, voiceId) : Promise.resolve()).then(() => summarize(task.id));
 }
 
 /** Archive puts a task's open side chats away with it; unarchive (or undo) brings back the ones it put away. */
@@ -438,9 +451,8 @@ async function chooseFolder(ctx: Ctx, task: Task, me: Person | undefined): Promi
   const fallback = defaultFolderOf(getSettings(task.owner ?? null).defaultFolder, home) ?? root;
   // Only what each folder is about, no titles of earlier tasks there: a folder is picked when the prompt names it,
   // never because earlier tasks there were on a similar topic.
-  const candidates: Candidate[] = folders(ctx)
-    .filter((f) => f.path !== home)
-    .slice(0, 40)
+  const discovered = folders(ctx).filter((f) => f.path !== home);
+  const candidates: Candidate[] = mergeFolderCandidates(discovered, promptFolders(task.prompt, home))
     .map((f) => ({ path: f.path, recent: f.recent, about: aboutFolder(f.path) }));
   const name = userName(task.owner ?? currentPerson());
   let choice: FolderChoice | null = null;
@@ -1092,6 +1104,7 @@ export function register(router: Router) {
             if (commandRefused(ctx, task, picked)) return json(res, 403, { error: commandRefused(ctx, task, picked) });
             if (!claimVoice(voice.id, task.id)) return json(res, 200, { ok: true });
             if (task.status === 'archived' || task.remindAt) updateTask(task.id, { status: task.status === 'archived' ? 'input' : task.status, remindAt: null });
+            sideFirstMessage(task, picked, voice.id);
             void sendAs(ctx, task.id, picked, mode, typeof body.askId === 'string' && !found0(task.id, body.askId)?.proposal ? body.askId : undefined, undefined, voice);
             return json(res, 200, { ok: true });
           }
@@ -1136,6 +1149,7 @@ export function register(router: Router) {
             void send(task.id, `[A note from the agent of the task "${by.ref?.title ?? 'another task'}", not from ${ownerName(task)}.]\n${text}`, mode, 'system');
             return json(res, 200, { ok: true });
           }
+          sideFirstMessage(task, text);
           void sendAs(ctx, task.id, text, mode, typeof body.askId === 'string' && !found?.proposal ? body.askId : undefined);
           return json(res, 200, draftAnswer ?? { ok: true });
         }
@@ -1488,12 +1502,16 @@ export function register(router: Router) {
           const STATUSES = ['working', 'input', 'archived'];
           const PENDINGS = ['ask', 'done', 'reply', 'stopped', 'error', 'limit'];
           if (!STATUSES.includes(String(body.status))) return json(res, 400, { error: 'Unknown status' });
-          const pending = PENDINGS.includes(String(body.pending)) ? (body.pending as Task['pending']) : null;
+          // Working between turns (the orchestrator deciding, a retry's countdown, a wait for the computer): the archive's
+          // stop ended that, so nothing goes on by itself; the task comes back in Needs you with Resume (#2616).
+          const stopped = body.status === 'working' && body.resume !== true && !isRunning(task.id);
+          const status = stopped ? 'input' : body.status as Task['status'];
+          const pending = stopped ? 'stopped' : PENDINGS.includes(String(body.pending)) ? (body.pending as Task['pending']) : null;
           const remindAt = Number.isFinite(Number(body.remindAt)) && Number(body.remindAt) > Date.now() ? Number(body.remindAt) : null;
           // The state before the undo, read before updateTask changes the task.
           const was = { status: task.status, remindAt: task.remindAt };
           if (was.status === 'archived' && body.status !== 'archived') archiveSideChats(task, false);
-          updateTask(task.id, { status: body.status as Task['status'], pending, remindAt });
+          updateTask(task.id, { status, pending, remindAt });
           if (body.status === 'archived' && was.status !== 'archived') archiveSideChats(task, true);
           if (was.status === 'archived' && body.status !== 'archived') activity(task.id, 'unarchive', 'Unarchived (undo)', { by: byOf(ctx, task.id) });
           else if (body.status === 'archived' && was.status !== 'archived') activity(task.id, 'archive', 'Archived again (undo)', { by: byOf(ctx, task.id) });
