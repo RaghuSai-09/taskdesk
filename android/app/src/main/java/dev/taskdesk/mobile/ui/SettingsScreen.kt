@@ -115,7 +115,7 @@ class SettingsActions(
     val call: (suspend (String, String, Map<String, Any?>?) -> String)? = null,
     /** Every provider's models (GET /api/models): Settings › AI providers › Preferred AI model. */
     val models: (suspend () -> List<dev.taskdesk.mobile.api.Model>)? = null,
-    /** Settings › Agent browser › Live view: the server browser's live view (the Browser tab). */
+    /** Settings › Agent browser › Live view: the server browser's live view (full screen, also from the Chats screen's globe). */
     val openBrowser: (() -> Unit)? = null,
 )
 
