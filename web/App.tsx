@@ -57,7 +57,7 @@ import { Dividers, resetWidths } from "./Dividers.tsx";
 import { SLASH_RUN, type SlashRunDetail } from "./SlashMenu.tsx";
 import type { BotStats, ChatSummary, Link, MacPage, Place, RemindFrom, Sidebar, SystemStatus, WhatsAppSummary } from "./api.ts";
 import { nowLine, setViewOnly } from "./api.ts";
-import { remindAtOf } from "./when.ts";
+import { remindAtOf, whenText } from "./when.ts";
 import { archiveKey, botAway, needsYou, quietAway, viewOf, type View } from "./view.ts";
 import { LinkPicker, taskLinks } from "./LinkPicker.tsx";
 import { TerminalPane, type TermSpec } from "./Terminal.tsx";
@@ -193,6 +193,15 @@ const openPrivate = () => {
 };
 
 // The first three are the tabs at the top; the ones with an icon are entries in the sidebar.
+/** Draft: how long until a time, in one short unit (45m, 5h, 4d, 3w). */
+const shortIn = (ms: number) => {
+  const m = Math.max(1, Math.round(ms / 60_000));
+  if (m < 60) return `${m}m`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h}h`;
+  const d = Math.round(h / 24);
+  return d < 7 ? `${d}d` : `${Math.round(d / 7)}w`;
+};
 /** The icon in front of each tab at the top (Active, Working, Archive). */
 const TAB_ICON: Partial<Record<View, keyof typeof I>> = { input: "activeDot", working: "play", archived: "archive" };
 // The labels stay English (the keys of web/i18n.ts): TAB_NAME is translated where it shows.
@@ -2221,6 +2230,8 @@ export function App() {
   // scrolls to its end (`ArchiveMore`), and a search there asks the server, which knows the whole archive.
   // `archiveNext`: undefined until the first page, then the cursor of the next one (null at the end).
   const [archiveNext, setArchiveNext] = useState<string | null | undefined>(undefined);
+  // Draft: how many tasks the archive holds (the first page's `total`), for the folded Archive section's number.
+  const [archiveTotal, setArchiveTotal] = useState(0);
   const archiveBusy = useRef(false);
   const loadArchive = useCallback((before: string | null) => {
     if (archiveBusy.current) return;
@@ -2230,18 +2241,35 @@ export function App() {
       .then((page) => {
         setTasks((live) => mergeSome(live, page.tasks));
         setArchiveNext(page.next);
+        if (before === null && typeof page.total === "number") setArchiveTotal(page.total);
       })
       .catch(() => {})
       .finally(() => {
         archiveBusy.current = false;
       });
   }, []);
+  // Folded sections at the bottom of the sidebar (draft): closed by default, kept per device.
+  // Draft: a Scheduled row's delete waits for a second click (no dialog).
+  const [delArmed, setDelArmed] = useState<string | null>(null);
+  const [drawers, setDrawers] = useState<string[]>(() => {
+    try {
+      return JSON.parse(localStorage.getItem("side-drawers") ?? "[]") as string[];
+    } catch {
+      return [];
+    }
+  });
+  const toggleDrawer = (id: string) =>
+    setDrawers((d) => {
+      const next = d.includes(id) ? d.filter((x) => x !== id) : [...d, id];
+      localStorage.setItem("side-drawers", JSON.stringify(next));
+      return next;
+    });
   useEffect(() => {
-    if (loaded && tab === "archived" && archiveNext === undefined) loadArchive(null);
-  }, [loaded, tab, archiveNext, loadArchive]);
+    if (loaded && (tab === "archived" || !phone) && archiveNext === undefined) loadArchive(null);
+  }, [loaded, tab, phone, archiveNext, loadArchive]);
   useEffect(() => {
     const q = query.trim();
-    if (!loaded || tab !== "archived" || !q || archiveNext === null) return;
+    if (!loaded || (tab !== "archived" && phone) || !q || archiveNext === null) return;
     const timer = setTimeout(() => void api.archive(null, q).then((page) => setTasks((live) => mergeSome(live, page.tasks))).catch(() => {}), 250);
     return () => clearTimeout(timer);
   }, [loaded, tab, query, archiveNext]);
@@ -2461,8 +2489,12 @@ export function App() {
     },
     [issueGroups],
   );
+  // Draft: on a wide screen the main list is always Active; Later, Scheduled, Bots and Archive are folded sections
+  // at the bottom of the sidebar (`SideDrawers`).
+  const listTab: View = phone ? tab : tab === "working" && workingTab ? "working" : "input";
   const list = useMemo(() => {
     // Pinned tasks (web/pins.ts, I) head every list but Archive, whatever list they are in.
+    const tab = listTab;
     const rows = tab === "input" && !workingTab ? [...byTab.input, ...byTab.working] : byTab[tab];
     const base = withPins(rows, [...byTab.input, ...byTab.working, ...byTab.workflows, ...byTab.reminders], tab === "archived", pinWho());
     // A search shows only its matches: the open task does not keep a row there.
@@ -2470,9 +2502,11 @@ export function App() {
     // The WhatsApp chat opens from Bots only: it never gets a row.
     const row = mainTask && (tasks.find((t) => t.id === mainTask.id) ?? mainTask);
     if (!row || row.channel || query.trim() || base.some((t) => t.id === row.id) || row.id === leftId) return base;
+    // Draft: a task that lives in a folded section (Later, Scheduled, Bots, Archive) keeps its row there only.
+    if (!phone && (row.bot || ["reminders", "workflows", "archived"].includes(viewOf(row, Date.now())))) return base;
     const at = Math.min(lastIndex.current, base.length);
     return [...base.slice(0, at), row, ...base.slice(at)];
-  }, [byTab, tab, workingTab, mainTask, tasks, query, leftId]);
+  }, [byTab, listTab, phone, workingTab, mainTask, tasks, query, leftId]);
   // How the sidebar sorts (the filter next to the views, web/SideSort.tsx): one list by default; the person's own setting.
   const [sidebarSort, setSidebarSort] = useState<Sidebar>(DEFAULT_SIDEBAR);
   const sidebarRef = useRef(sidebarSort);
@@ -2494,6 +2528,22 @@ export function App() {
   const [dropOn, setDropOn] = useState<string | null>(null);
   // Pinned tasks (web/pins.ts) head the list in a group of their own; the rest is sorted as the setting says.
   const sections = useMemo(() => {
+    // Draft: a search on a wide screen looks in every section and shows one list with a heading per section.
+    if (!phone && query.trim()) {
+      const seen = new Set<string>();
+      const take = (rows: Task[]) => rows.filter((t) => !seen.has(t.id) && (seen.add(t.id), true));
+      const bots = take([...byTab.input, ...byTab.working, ...byTab.workflows, ...byTab.reminders].filter((t) => !!t.bot));
+      const groups: [string, Task[]][] = [
+        [tr("Needs you"), take(byTab.input)],
+        ["Working", take(byTab.working)],
+        [tr("Later"), take(byTab.reminders)],
+        [tr("Scheduled"), take(byTab.workflows)],
+        [tr("Bots"), bots],
+        [tr("Archive"), take(byTab.archived)],
+      ];
+      return groups.flatMap(([head, rows]) => rows.map((t, i) => ({ t, head: i === 0 ? (head === "Working" ? WORKING_HEAD : head) : null })));
+    }
+    const tab = listTab;
     const out = pinSections(list, tab === "archived", pinWho(), (rest) => sectionize(rest, sidebarSort, groupOfTask, issueGroups.names));
     // One Active tab, one plain list: a "Working" head above the first task an agent works on, when Needs you has
     // tasks above it.
@@ -2501,7 +2551,7 @@ export function App() {
     const at = out.findIndex(({ t }) => !isPinned(t, pinWho()) && viewOf(t, now) === "working");
     if (at > 0 && out.slice(0, at).some(({ t }) => !isPinned(t, pinWho())) && (out[at].head === null || out[at].head === REST_HEAD)) out[at] = { ...out[at], head: WORKING_HEAD };
     return out;
-  }, [list, tab, workingTab, now, sidebarSort, groupOfTask, issueGroups]);
+  }, [list, listTab, workingTab, now, sidebarSort, groupOfTask, issueGroups, phone, query, byTab]);
   // Right-hand columns of the rows: the Bot tag, then the run time. A column exists for every row once any row in the list needs it, so tags and times form straight lines.
   const anyTimerRow = sections.some(({ t }) => !!(t.busy && t.turnStartedAt && !t.placeWait));
   const folderSort = sidebarSort.sort === "folders" && sidebarSort.folders.length > 0;
@@ -5572,6 +5622,198 @@ export function App() {
     window.addEventListener(SLASH_RUN, on);
     return () => window.removeEventListener(SLASH_RUN, on);
   }, []);
+  // One sidebar row: the main list and the folded sections use the same layout.
+  const rowFor = (t: Task, head: string | null, drawer = false) => {
+      const v = viewOf(t, now);
+      const run = nextRun(t);
+      const theirs = mp && !isMine(t);
+      const shown = splitIssueKey(serverText(t.title));
+      // A Bot's task: its face in a tile instead of in the title, its name in the second line, a tinted row.
+      const face = t.bot?.face?.trim();
+      // A Bot's row always carries the Bot's name (its tasks' own titles change with each wake-up).
+      const title = t.bot?.name?.trim() || (face && shown.title.startsWith(face) ? shown.title.slice(face.length).trim() : shown.title);
+      return (
+        <Fragment key={t.id}>
+        {head && (head === PINNED_HEAD || head === REST_HEAD || head === WORKING_HEAD) && <div className="side-group">{tr(head === PINNED_HEAD ? "Pinned" : head === WORKING_HEAD ? "Working" : "Tasks")}</div>}
+        {head && head !== PINNED_HEAD && head !== REST_HEAD && head !== WORKING_HEAD && (
+          <div
+            className={`side-group ${dropOn === head ? "drop" : ""}`}
+            onDragOver={folderSort ? (e) => (e.preventDefault(), setDropOn(head)) : undefined}
+            onDragLeave={folderSort ? () => setDropOn(null) : undefined}
+            onDrop={
+              folderSort
+                ? (e) => {
+                    e.preventDefault();
+                    setDropOn(null);
+                    const id = e.dataTransfer.getData("text/x-taskdesk-task");
+                    if (id) saveSidebar(moveToFolder(sidebarSort, id, head === NO_FOLDER ? null : head));
+                  }
+                : undefined
+            }
+          >
+            {head}
+          </div>
+        )}
+        <button
+          type="button"
+          draggable={folderSort || undefined}
+          onDragStart={folderSort ? (e) => e.dataTransfer.setData("text/x-taskdesk-task", t.id) : undefined}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setRowMenu({ x: e.clientX, y: e.clientY, taskId: t.id });
+          }}
+          className={`srow ${boldRow(t, pinWho(), t.id === rowSel) ? "unread" : ""} ${t.bot ? "bot" : ""} ${isPriority(t, now) ? "prio" : ""} ${t.id === rowSel && !creating && !botsBoard && !listPage ? "sel" : ""} ${!drawer && v !== listTab && !(listTab === "input" && v === "working" && !workingTab) && !isPinned(t, pinWho()) ? "moved" : ""}`}
+          data-k={rowKind(t, v, needsYou(t))}
+          title={`${theirs ? personName(t.owner) + " · " : ""}${rowStatus(t, v, run) || tr("Done")}`}
+          onClick={() => {
+            setCreating(false);
+            setBotsBoard(false);
+            leaveListPage();
+            setSelected(chatOf(t.id));
+            setPhoneChat(true);
+          }}
+        >
+          <RowMark mark={rowMark(t, v, needsYou(t))} />
+          <span className="srow-text">
+            <span className="srow-title">
+              {t.bot && <span className="srow-face" aria-hidden="true"><BotFace face={face || "🤖"} /></span>}
+              {isPriority(t, now) && (
+                <span className="srow-prio" title={priorityLeft(t, now) ? tr("Priority, {time} left · ⇧X to change", { time: priorityLeft(t, now) ?? "" }) : tr("Priority · ⇧X to change")} aria-label={tr("Priority")}>
+                  ⚡
+                </span>
+              )}
+              {title}
+              {isPriority(t, now) && priorityLeft(t, now) && <span className="srow-prio-left">{priorityLeft(t, now)}</span>}
+            </span>
+            {(() => {
+              // Every row has a second line: one status word (web/rowstatus.ts), never empty. The coloured dot sits left of both lines.
+              const st = rowStatus(t, v, run) || tr("Done");
+              return (
+                <span className="srow-st" title={st}>
+                  {theirs && <span className="srow-owner">{personName(t.owner)} · </span>}
+                  <span className="srow-st-text">{st}</span>
+                </span>
+              );
+            })()}
+          </span>
+          {((t.bot && anyTimerRow) || (t.busy && t.turnStartedAt && !t.placeWait)) && <span className="srow-col srow-tm">{t.busy && t.turnStartedAt && !t.placeWait && <RowTimer since={t.turnStartedAt} />}</span>}
+          {t.bot && <span className="srow-col srow-bt" title={t.bot.name || tr("Bot")}><BotFace face={face || "🤖"} size={14} /></span>}
+          {t.channel === "inbox" && inboxSourceOf.get(t.id) && (
+            <span className="srow-col srow-chan">
+              <InboxBadge channel={inboxSourceOf.get(t.id)!.channel} connector={inboxSourceOf.get(t.id)!.connector} account={inboxSourceOf.get(t.id)!.account} small />
+            </span>
+          )}
+          {(() => {
+            const n = sideChatsOf(t, tasksAll).length;
+            return n > 0 ? <span className="srow-sides" title={tr("{n} chats: open one with ⇧← / ⇧→", { n: n + 1 })}>{tr("{n} chats", { n: n + 1 })}</span> : null;
+          })()}
+          {drawer && v === "reminders" && t.remindAt && (
+            // Draft: a Later row shows when it comes back; a click changes the time (the remind picker, H).
+            <span
+              role="button"
+              tabIndex={-1}
+              className="srow-when"
+              data-tip={`${tr("Back {when}", { when: whenText(t.remindAt, now, tr) })} · ${tr("Click to change")} · H`}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (denied(t, "remind")) return;
+                setSelected(t.id);
+                setRemind(true);
+              }}
+            >
+              <I.clock />
+              {shortIn(t.remindAt - now)}
+            </span>
+          )}
+          {t.status === "archived" && !t.channel && !(drawer && t.workflow?.jobs.length) && (
+            // Draft: an archived row has Unarchive on hover (the same as E on it).
+            <span className="srow-acts">
+              <span
+                role="button"
+                tabIndex={-1}
+                className="srow-pin"
+                aria-label={tr("Unarchive")}
+                data-tip={`${tr("Unarchive")} · E`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  archiveRow(t);
+                }}
+              >
+                <I.reply />
+              </span>
+            </span>
+          )}
+          {drawer && !t.bot && !!t.workflow?.jobs.length && (() => {
+            // Draft: a Scheduled row has the Scheduled page's actions on hover: run now, pause/resume, delete (twice).
+            const j = t.workflow!.jobs[0];
+            const name = j.about || t.title;
+            const fail = (e: unknown) => flash((e as Error).message);
+            const armed = delArmed === `${t.id}:${j.id}`;
+            return (
+              <span className={`srow-acts${armed ? " armed" : ""}`}>
+                <span role="button" tabIndex={-1} className="srow-pin" aria-label={tr("Run now")} data-tip={`${tr("Run now")} · R`} onClick={(e) => { e.stopPropagation(); void api.runJob(t.id, j.id).then(() => flash(tr("Started: {name}", { name })), fail); }}>
+                  <I.play />
+                </span>
+                <span role="button" tabIndex={-1} className="srow-pin" aria-label={tr(j.paused ? "Resume" : "Pause")} data-tip={`${tr(j.paused ? "Resume" : "Pause")} · P`} onClick={(e) => { e.stopPropagation(); void (j.paused ? api.resumeJob(t.id, j.id) : api.pauseJob(t.id, j.id)).then(() => flash(tr(j.paused ? "Resumed: {name}" : "Paused: {name}", { name })), fail); }}>
+                  {j.paused ? <I.repeat /> : <I.pause />}
+                </span>
+                <span role="button" tabIndex={-1} className={`srow-pin${armed ? " danger" : ""}`} aria-label={tr("Delete schedule")} data-tip={armed ? tr("Click again to delete the schedule") : `${tr("Delete schedule")} · ⌫`} onClick={(e) => { e.stopPropagation(); if (!armed) { setDelArmed(`${t.id}:${j.id}`); return; } setDelArmed(null); void api.unscheduleJob(t.id, j.id).then(() => flash(tr("Deleted: {name}", { name })), fail); }}>
+                  <I.trash />
+                </span>
+              </span>
+            );
+          })()}
+          {t.status !== "archived" && !t.channel && !(drawer && !t.bot && t.workflow?.jobs.length) && (
+            // On hover: the run time makes room for Archive (E), Later (H) and the ⋯ button that opens the row menu (Pin is there, I). Same icons as the chat header.
+            <span className="srow-acts">
+              <span
+                role="button"
+                tabIndex={-1}
+                className="srow-pin"
+                aria-label={tr("Archive##verb")}
+                data-tip={`${tr("Archive##verb")} · E`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  archiveRow(t);
+                }}
+              >
+                <I.archive />
+              </span>
+              <span
+                role="button"
+                tabIndex={-1}
+                className="srow-pin"
+                aria-label={tr("Later")}
+                data-tip={`${tr("Later")} · H`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (denied(t, "remind")) return;
+                  setSelected(t.id);
+                  setRemind(true);
+                }}
+              >
+                <I.clock />
+              </span>
+              <span
+                role="button"
+                tabIndex={-1}
+                className="srow-pin srow-more"
+                aria-label={tr("More")}
+                data-tip={tr("More")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const r = e.currentTarget.getBoundingClientRect();
+                  setRowMenu({ x: r.left, y: r.bottom + 2, taskId: t.id });
+                }}
+              >
+                <I.more />
+              </span>
+            </span>
+          )}
+        </button>
+        </Fragment>
+      );
+  };
   return (
     <TaskActions.Provider value={taskActions}>
     <div
@@ -5627,6 +5869,7 @@ export function App() {
             <span>{tr("New task")}</span>
             <kbd>C</kbd>
           </button>
+          {!phone && <div className="side-sort-slot"><SideSort sidebar={sidebarSort} onChange={saveSidebar} who={who} onWho={setWho} showWho={mp && !onlyMine} groups={issueGroups.names.length} /></div>}
           <label className={`side-item search ${query ? "on" : ""}`}>
             <I.search />
             <input
@@ -5657,6 +5900,7 @@ export function App() {
           {TABS.map((t, i) => {
             // Later and Workflows show only when they hold a task (or are open); G R / G F reach them always.
             const rows = !phone && t.id === "workflows" ? flowTasks : byTab[t.id];
+            if (!phone) return null; // draft: folded sections at the bottom instead
             if (!t.icon || (rows.length === 0 && tab !== t.id && route.page !== VIEW_PAGE[t.id])) return null;
             const row: SideRow = t.id === "workflows" ? "scheduled" : "later";
             if (!phone && !sideShown(row)) return null;
@@ -5703,7 +5947,7 @@ export function App() {
             onHide={phone ? undefined : () => hideSideRow("todos")}
           />}
         </div>
-        {!phone && botsShown && sideShown("bots") && (
+        {false && !phone && botsShown && sideShown("bots") && (
           <BotsSide
             onHide={() => hideSideRow("bots")}
             bots={myBots}
@@ -5720,8 +5964,8 @@ export function App() {
             }}
           />
         )}
-        <div className="seg-row">
-        <nav className="seg" aria-label={tr("Views")}>
+        <div className="seg-row" hidden={!phone}>
+        {phone && <nav className="seg" aria-label={tr("Views")}>
           {TABS.map((t, i) =>
             t.icon || (t.id === "working" && !workingTab) ? null : (
               <button
@@ -5746,8 +5990,7 @@ export function App() {
               </button>
             ),
           )}
-        </nav>
-          {!phone && <SideSort sidebar={sidebarSort} onChange={saveSidebar} who={who} onWho={setWho} showWho={mp && !onlyMine} groups={issueGroups.names.length} />}
+        </nav>}
         </div>
         {TABS.find((t) => t.id === tab)?.icon && (
           <div className="list-head">
@@ -5799,147 +6042,61 @@ export function App() {
             </div>
           ) : list.length === 0 ? (
             <Empty className="side-empty">
-              {query ? tr("No task here matches “{q}”.", { q: query.trim() }) : tr(EMPTY[tab][0])}
+              {query ? tr("No task here matches “{q}”.", { q: query.trim() }) : tr(EMPTY[listTab][0])}
             </Empty>
           ) : (
-            sections.map(({ t, head }) => {
-              const v = viewOf(t, now);
-              const run = nextRun(t);
-              const theirs = mp && !isMine(t);
-              const shown = splitIssueKey(serverText(t.title));
-              // A Bot's task: its face in a tile instead of in the title, its name in the second line, a tinted row.
-              const face = t.bot?.face?.trim();
-              // A Bot's row always carries the Bot's name (its tasks' own titles change with each wake-up).
-              const title = t.bot?.name?.trim() || (face && shown.title.startsWith(face) ? shown.title.slice(face.length).trim() : shown.title);
-              return (
-                <Fragment key={t.id}>
-                {head && (head === PINNED_HEAD || head === REST_HEAD || head === WORKING_HEAD) && <div className="side-group">{tr(head === PINNED_HEAD ? "Pinned" : head === WORKING_HEAD ? "Working" : "Tasks")}</div>}
-                {head && head !== PINNED_HEAD && head !== REST_HEAD && head !== WORKING_HEAD && (
-                  <div
-                    className={`side-group ${dropOn === head ? "drop" : ""}`}
-                    onDragOver={folderSort ? (e) => (e.preventDefault(), setDropOn(head)) : undefined}
-                    onDragLeave={folderSort ? () => setDropOn(null) : undefined}
-                    onDrop={
-                      folderSort
-                        ? (e) => {
-                            e.preventDefault();
-                            setDropOn(null);
-                            const id = e.dataTransfer.getData("text/x-taskdesk-task");
-                            if (id) saveSidebar(moveToFolder(sidebarSort, id, head === NO_FOLDER ? null : head));
-                          }
-                        : undefined
-                    }
-                  >
-                    {head}
-                  </div>
-                )}
-                <button
-                  type="button"
-                  draggable={folderSort || undefined}
-                  onDragStart={folderSort ? (e) => e.dataTransfer.setData("text/x-taskdesk-task", t.id) : undefined}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    setRowMenu({ x: e.clientX, y: e.clientY, taskId: t.id });
-                  }}
-                  className={`srow ${boldRow(t, pinWho(), t.id === rowSel) ? "unread" : ""} ${t.bot ? "bot" : ""} ${isPriority(t, now) ? "prio" : ""} ${t.id === rowSel && !creating && !botsBoard && !listPage ? "sel" : ""} ${v !== tab && !(tab === "input" && v === "working" && !workingTab) && !isPinned(t, pinWho()) ? "moved" : ""}`}
-                  data-k={rowKind(t, v, needsYou(t))}
-                  title={`${theirs ? personName(t.owner) + " · " : ""}${rowStatus(t, v, run) || tr("Done")}`}
-                  onClick={() => {
-                    setCreating(false);
-                    setBotsBoard(false);
-                    leaveListPage();
-                    setSelected(chatOf(t.id));
-                    setPhoneChat(true);
-                  }}
-                >
-                  <RowMark mark={rowMark(t, v, needsYou(t))} />
-                  <span className="srow-text">
-                    <span className="srow-title">
-                      {t.bot && <span className="srow-face" aria-hidden="true"><BotFace face={face || "🤖"} /></span>}
-                      {isPriority(t, now) && (
-                        <span className="srow-prio" title={priorityLeft(t, now) ? tr("Priority, {time} left · ⇧X to change", { time: priorityLeft(t, now) ?? "" }) : tr("Priority · ⇧X to change")} aria-label={tr("Priority")}>
-                          ⚡
+            sections.map(({ t, head }) => rowFor(t, head, !phone && !!query.trim()))
+          )}
+          {loaded && phone && tab === "archived" && archiveNext && !query.trim() && <ArchiveMore key={archiveNext} onMore={() => loadArchive(archiveNext)} />}
+        </div>
+        {!phone && loaded && !query.trim() && (() => {
+          const botTasks = myBots.map((b) => tasks.find((x) => x.id === b.id)).filter((x): x is Task => !!x && !x.channel && x.status !== "archived");
+          const groups: { id: string; label: string; icon: keyof typeof I; rows: Task[]; keys: string; more?: boolean }[] = [
+            { id: "reminders", label: "Later", icon: "clock", rows: byTab.reminders, keys: "G R" },
+            { id: "workflows", label: "Scheduled", icon: "repeat", rows: flowTasks, keys: "G F" },
+            ...(botsShown ? [{ id: "bots", label: "Bots", icon: "orchestrator" as keyof typeof I, rows: botTasks, keys: "G B" }] : []),
+            { id: "archived", label: "Archive", icon: "archive", rows: byTab.archived, keys: "G A", more: true },
+          ];
+          return (
+            <div className="side-drawers">
+              {groups.filter((g) => g.rows.length > 0 || (g.id !== "reminders" && g.id !== "workflows")).map((g) => {
+                const open = drawers.includes(g.id);
+                const Ic = I[g.icon] ?? I.archive;
+                                return (
+                  <div key={g.id} className={`side-drawer${open ? " open" : ""}`}>
+                    <button type="button" className="side-drawer-head" aria-expanded={open} onClick={() => toggleDrawer(g.id)} data-tip={`${tr(g.label)} · ${g.keys}`}>
+                      {g.id === "bots" && (
+                        <span
+                          role="button"
+                          tabIndex={-1}
+                          className="srow-pin side-drawer-add"
+                          aria-label={tr("Hire a Bot")}
+                          data-tip={`${tr("Hire a Bot")} · ⇧N`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setHire({});
+                          }}
+                        >
+                          <I.plus />
                         </span>
                       )}
-                      {title}
-                      {isPriority(t, now) && priorityLeft(t, now) && <span className="srow-prio-left">{priorityLeft(t, now)}</span>}
-                    </span>
-                    {(() => {
-                      // Every row has a second line: one status word (web/rowstatus.ts), never empty. The coloured dot sits left of both lines.
-                      const st = rowStatus(t, v, run) || tr("Done");
-                      return (
-                        <span className="srow-st" title={st}>
-                          {theirs && <span className="srow-owner">{personName(t.owner)} · </span>}
-                          <span className="srow-st-text">{st}</span>
-                        </span>
-                      );
-                    })()}
-                  </span>
-                  {((t.bot && anyTimerRow) || (t.busy && t.turnStartedAt && !t.placeWait)) && <span className="srow-col srow-tm">{t.busy && t.turnStartedAt && !t.placeWait && <RowTimer since={t.turnStartedAt} />}</span>}
-                  {t.bot && <span className="srow-col srow-bt" title={t.bot.name || tr("Bot")}><BotFace face={face || "🤖"} size={14} /></span>}
-                  {t.channel === "inbox" && inboxSourceOf.get(t.id) && (
-                    <span className="srow-col srow-chan">
-                      <InboxBadge channel={inboxSourceOf.get(t.id)!.channel} connector={inboxSourceOf.get(t.id)!.connector} account={inboxSourceOf.get(t.id)!.account} small />
-                    </span>
-                  )}
-                  {(() => {
-                    const n = sideChatsOf(t, tasksAll).length;
-                    return n > 0 ? <span className="srow-sides" title={tr("{n} chats: open one with ⇧← / ⇧→", { n: n + 1 })}>{tr("{n} chats", { n: n + 1 })}</span> : null;
-                  })()}
-                  {t.status !== "archived" && !t.channel && (
-                    // On hover: the run time makes room for Archive (E), Later (H) and the ⋯ button that opens the row menu (Pin is there, I). Same icons as the chat header.
-                    <span className="srow-acts">
-                      <span
-                        role="button"
-                        tabIndex={-1}
-                        className="srow-pin"
-                        aria-label={tr("Archive##verb")}
-                        data-tip={`${tr("Archive##verb")} · E`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          archiveRow(t);
-                        }}
-                      >
-                        <I.archive />
-                      </span>
-                      <span
-                        role="button"
-                        tabIndex={-1}
-                        className="srow-pin"
-                        aria-label={tr("Later")}
-                        data-tip={`${tr("Later")} · H`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (denied(t, "remind")) return;
-                          setSelected(t.id);
-                          setRemind(true);
-                        }}
-                      >
-                        <I.clock />
-                      </span>
-                      <span
-                        role="button"
-                        tabIndex={-1}
-                        className="srow-pin srow-more"
-                        aria-label={tr("More")}
-                        data-tip={tr("More")}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          const r = e.currentTarget.getBoundingClientRect();
-                          setRowMenu({ x: r.left, y: r.bottom + 2, taskId: t.id });
-                        }}
-                      >
-                        <I.more />
-                      </span>
-                    </span>
-                  )}
-                </button>
-                </Fragment>
-              );
-            })
-          )}
-          {loaded && tab === "archived" && archiveNext && !query.trim() && <ArchiveMore key={archiveNext} onMore={() => loadArchive(archiveNext)} />}
-        </div>
+                      <span className="side-drawer-chev"><I.chevron /></span>
+                      {false && <Ic />}
+                      <span className="side-drawer-label">{tr(g.label)}</span>
+                      {g.id === "archived" ? <span className="side-drawer-n thin">{Math.max(archiveTotal, g.rows.length)}</span> : g.rows.length > 0 && <span className="side-drawer-n">{g.rows.length}</span>}
+                    </button>
+                    {open && (
+                      <div className="side-drawer-list">
+                        {g.rows.length === 0 ? <div className="side-drawer-empty">{tr("Nothing here")}</div> : g.rows.map((t) => rowFor(t, null, true))}
+                        {g.more && archiveNext && !query.trim() && <ArchiveMore key={archiveNext} onMore={() => loadArchive(archiveNext)} />}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
         {!connected && (
           // The service is not reachable: the same "offline" line as a phone or Mac that is away (HostLine).
           <div className="sys-hosts">
@@ -6128,7 +6285,7 @@ export function App() {
                 </button>
               </header>
             )}
-            <h2>{tr(EMPTY[tab][0])}</h2>
+            <h2>{tr(EMPTY[listTab][0])}</h2>
             <p className="muted">{tr(EMPTY[tab][1])}</p>
             {(tab === "input" || tab === "working") && (
               <Button

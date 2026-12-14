@@ -2195,7 +2195,10 @@ button.mrow.team-more { border-top: 1px solid var(--line); }
 /* The Mac app's window buttons sit in this strip: it keeps its full height there. */
 .electron .side-top { height: var(--bar-h); }
 .side-actions.compact { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px; padding: 0 10px 8px; }
-.side-actions.compact > * { order: 5; flex-basis: 100%; }
+.side-actions.compact > * { order: -1; flex-basis: 100%; }
+/* Draft: Inbox and To-dos above Search and New task. */
+.side-actions.compact > .side-item.search, .side-actions.compact > .side-item:first-child { margin-top: 6px; }
+.seg-row { justify-content: flex-end; }
 .side-actions.compact > .side-item.search { order: 0; flex: 1 1 0; min-width: 0; height: 32px; gap: 8px; padding: 0 8px; background: var(--surface); box-shadow: none; border: 1px solid var(--line); }
 .side-actions.compact > .side-item.search input::placeholder { color: var(--ink-faint); }
 .side-actions.compact > .side-item.search:focus-within { border-color: var(--ring); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ring) 25%, transparent); }
@@ -3437,3 +3440,49 @@ button.sound-chip { padding: 0 11px; }
 .sound-chip .sound-x { padding: 0 9px 0 2px; opacity: 0.7; }
 .sound-chip .sound-x:hover { opacity: 1; }
 .sound-add { box-shadow: inset 0 0 0 1px var(--line); background: none; }
+
+/* Draft: Later, Scheduled, Bots and Archive as folded sections at the bottom of the sidebar (like T3 Code). */
+.seg-title { flex: 1; padding: 0 10px; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink-muted); }
+.side-drawers { flex: none; max-height: 55%; overflow-y: auto; padding: 4px 8px 6px; border-top: 1px solid var(--line-soft); display: flex; flex-direction: column; gap: 1px; }
+.side-drawer-head { width: 100%; display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--ink-muted); text-align: left; font: inherit; font-size: var(--fs-sm); }
+.side-drawer-head:hover { background: var(--sidebar-hover); color: var(--ink); }
+.side-drawer-head svg { flex: none; color: var(--ink-faint); }
+.side-drawer-label { flex: 1; }
+.side-drawer-chev { order: 10; margin-left: 2px; display: inline-grid; place-items: center; width: 12px; transition: transform 0.15s; }
+.side-drawer-chev svg { width: 11px; height: 11px; }
+.side-drawer.open .side-drawer-chev { transform: rotate(90deg); }
+.side-drawer.open .side-drawer-head { color: var(--ink); }
+.side-drawer-list { padding: 1px 0 6px; }
+.side-drawer-empty { padding: 6px 10px 8px 30px; font-size: var(--fs-xs); color: var(--ink-faint); }
+.side-actions.compact > .side-sort-slot { order: 1; flex: none; flex-basis: auto; margin-top: 6px; display: flex; align-items: center; }
+.srow-when { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 2px 4px; border-radius: var(--radius-xs); color: var(--info); font-size: var(--fs-xs); font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; }
+.srow-when svg { width: 13px; height: 13px; }
+
+.side-drawer .srow:has(.srow-when):hover .srow-acts { display: none; }
+.seg-row[hidden] { display: none; }
+.side-drawer-n { font-size: var(--fs-xs); font-variant-numeric: tabular-nums; color: var(--ink-muted); }
+.side-drawer-n.thin { font-weight: 300; color: var(--ink-disabled); }
+
+/* Draft: every section has the line + soft shadow on top; an open one is lightly tinted, so its rows never look like the main list's. */
+.side-drawers { border-top: 1px solid var(--line); box-shadow: 0 -6px 12px -10px rgba(0,0,0,0.18); padding: 0 0 4px; gap: 0; }
+.side-drawer:first-child { border-top: 0; box-shadow: none; }
+.side-drawer { position: relative; background: var(--sidebar); padding: 3px 8px; }
+/* The line + shadow only around an open section (above it, and above the section after it). */
+.side-drawer.open, .side-drawer.open + .side-drawer { border-top: 1px solid var(--line); box-shadow: 0 -6px 12px -10px rgba(0,0,0,0.18); }
+.side-drawer.open .side-drawer-head { font-weight: 600; }
+.side-drawer-list .srow { padding-top: 5px; padding-bottom: 5px; }
+.side-drawer-list .srow-title { font-weight: 400; color: var(--ink-muted); }
+.side-drawer-list .srow.sel { background: var(--surface); }
+.side-drawer-list .srow.sel .srow-title { color: var(--ink); }
+.side-drawer-head:focus, .side-drawer-head:focus-visible { outline: none; box-shadow: none; }
+.side-drawer-head:focus-visible { background: var(--sidebar-hover); }
+/* Draft: no lines or shadows between the sections. */
+.side-drawers, .side-drawer, .side-drawer.open, .side-drawer.open + .side-drawer { border-top: 0; box-shadow: none; }
+/* Draft: on hover the Later time looks like the other row buttons (Archive, Later, ⋯). */
+.srow:hover .srow-when { height: 22px; padding: 0 6px; border-radius: 6px; background: var(--surface); color: var(--ink-muted); }
+.srow .srow-when:hover { background: var(--surface-hover); color: var(--ink); }
+.side-drawer-head { position: relative; }
+.side-drawer-add { position: absolute !important; right: 56px; top: 5px; width: 20px !important; height: 20px !important; opacity: 0; }
+.side-drawer-head:hover .side-drawer-add, .side-drawer-add:focus-visible { opacity: 1; }
+.srow-pin.danger { color: var(--danger); }
+.side-drawer-n { min-width: 20px; text-align: right; }
