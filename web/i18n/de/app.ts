@@ -810,4 +810,8 @@ export const DE_APP: Record<string, string> = {
   "Chat names in the app's language": 'Chat-Namen in der Sprache der App',
   "Chat names in the app's language: on": 'Chat-Namen in der Sprache der App: an',
   "Chat names in the app's language: off": 'Chat-Namen in der Sprache der App: aus',
+  'All Bots in one list': 'Alle Bots in einer Liste',
+  'All chats in one list': 'Alle Chats in einer Liste',
+  'Each Bot in its project and subfolder': 'Jeder Bot in seinem Projekt und Unterordner',
+  'Your projects and companies; drag a chat onto a project': 'Deine Projekte und Firmen; zieh einen Chat auf ein Projekt',
 };

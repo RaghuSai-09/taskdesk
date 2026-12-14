@@ -123,7 +123,7 @@ import { DONE_WINDOWS, GROUPINGS, ORDER_FIELDS, WHO } from "./issues.ts";
 import { FolderPick, SideSort } from "./SideSort.tsx";
 import { SessionMenu } from "./SessionMenu.tsx";
 import { boldRow, isUnread } from "./unread.ts";
-import { DEFAULT_SIDEBAR, NO_FOLDER, addFolder, moveToFolder, sectionize, sidebarEntries, sidebarOf, updateProject } from "./sidesort.ts";
+import { DEFAULT_SIDEBAR, NO_FOLDER, addFolder, moveToFolder, sectionize, sidebarEntries, sidebarOf, updateProject, withGroupProjects } from "./sidesort.ts";
 import { IssuesPage, TODOS_DISPLAY, TODOS_GROUP, TODOS_ORDER, TODOS_WHO } from "./Issues.tsx";
 import { Badge as InboxBadge, INBOX_EVENT, InboxList, InboxNoSession, InboxThreadPane, inboxOpensChannels, useInbox } from "./InboxPage.tsx";
 import { SendingToast, UndoSendRow } from "./SendTiming.tsx";
@@ -2966,9 +2966,8 @@ export function App() {
   }, []);
   const groupOfTask = useCallback(
     (t: Task) => {
-      const names = issueGroups.names;
-      const own = t.bot?.company && names.includes(t.bot.company) ? t.bot.company : issueGroups.byTask[t.id];
-      return own ?? "";
+      // Projects and groups are one: a Bot's company, else the group of the task's issue.
+      return t.bot?.company?.trim() || issueGroups.byTask[t.id] || "";
     },
     [issueGroups],
   );
@@ -3009,6 +3008,14 @@ export function App() {
     },
     [flash],
   );
+  // The sidebar's projects with the groups in them (web/sidesort.ts withGroupProjects).
+  const projSide = useMemo(() => withGroupProjects(sidebarSort, issueGroups.names, tasks, groupOfTask), [sidebarSort, issueGroups.names, tasks, groupOfTask]);
+  // Moves a chat into a project (null: no project); a group's project is saved as a project of its own first.
+  const moveChat = (id: string, name: string | null) => {
+    let side = sidebarRef.current;
+    if (name && !side.projects.some((p) => p.name === name)) side = addFolder(side, name);
+    saveSidebar(moveToFolder(side, id, name));
+  };
   saveSidebarRef.current = saveSidebar;
   const [folderPick, setFolderPick] = useState<{ x: number; y: number; taskId: string } | null>(null);
   // Right-click menu of a session row (web/RowMenu.tsx).
@@ -3032,15 +3039,26 @@ export function App() {
       return groups.flatMap(([head, rows]) => rows.map((t, i) => ({ t, head: i === 0 ? (head === "Working" ? WORKING_HEAD : head) : null })));
     }
     const tab = listTab;
-    const out = pinSections(list, tab === "archived", pinWho(), (rest) => sectionize(rest, sidebarSort, groupOfTask, issueGroups.names));
+    const out = pinSections(list, tab === "archived", pinWho(), (rest) => sectionize(rest, projSide, groupOfTask, issueGroups.names));
     // One Active tab, one plain list: a "Working" head above the first task an agent works on, when Needs you has
     // tasks above it.
     if (tab !== "input" || workingTab || sidebarSort.sort !== "list") return out;
     const at = out.findIndex(({ t }) => !isPinned(t, pinWho()) && viewOf(t, now) === "working");
     if (at > 0 && out.slice(0, at).some(({ t }) => !isPinned(t, pinWho())) && (out[at].head === null || out[at].head === REST_HEAD)) out[at] = { ...out[at], head: WORKING_HEAD };
     return out;
-  }, [list, listTab, workingTab, now, sidebarSort, groupOfTask, issueGroups, phone, query, byTab]);
-  const folderSort = sidebarSort.sort === "folders" && sidebarSort.projects.length > 0;
+  }, [list, listTab, workingTab, now, sidebarSort, projSide, groupOfTask, issueGroups, phone, query, byTab]);
+  const folderSort = projSide.sort === "folders" && projSide.projects.length > 0;
+  // The Bots view sorts on its own (this device): its projects (default) or one list of all Bots.
+  const [botSort, setBotSortState] = useState<"folders" | "list">(() => (localStorage.getItem("bot-sort") === "list" ? "list" : "folders"));
+  const setBotSort = (v: Sidebar["sort"]) => {
+    const next = v === "list" ? "list" : "folders";
+    setBotSortState(next);
+    try {
+      localStorage.setItem("bot-sort", next);
+    } catch {
+      // storage blocked: this window only
+    }
+  };
   // Folded projects in the sidebar: this device's own, kept across reloads (`folded-projects` in local storage).
   const [collapsedProjects, setCollapsedProjectsState] = useState<ReadonlySet<string>>(() => {
     try {
@@ -3062,10 +3080,10 @@ export function App() {
   const searchingProjects = Boolean(query.trim());
   const sidebarRows = useMemo(() => sidebarEntries(
     sections,
-    folderSort ? sidebarSort.projects : [],
+    folderSort ? projSide.projects : [],
     searchingProjects ? new Set() : collapsedProjects,
-    listTab === "input" && !searchingProjects,
-  ), [sections, folderSort, sidebarSort.projects, collapsedProjects, searchingProjects, listTab]);
+    false,
+  ), [sections, folderSort, projSide.projects, collapsedProjects, searchingProjects]);
   const visibleRows = useMemo(() => folderSort
     ? sidebarRows.flatMap((row) => "task" in row ? [row.task] : [])
     : list, [folderSort, sidebarRows, list]);
@@ -7186,7 +7204,7 @@ export function App() {
                     e.preventDefault();
                     setDropOn(null);
                     const id = e.dataTransfer.getData("text/x-taskdesk-task");
-                    if (id) saveSidebar(moveToFolder(sidebarSort, id, head === NO_FOLDER ? null : head));
+                    if (id) moveChat(id, head === NO_FOLDER ? null : head);
                   }
                 : undefined
             }
@@ -7491,7 +7509,7 @@ export function App() {
         {phone && (
           <div className="phone-head">
             <h1>{tr(phoneTab === "todos" ? "To-dos" : phoneTab === "bots" ? "Bots" : "Chats")}</h1>
-            {(phoneTab === "tasks" || phoneTab === "bots") && <SideSort sidebar={sidebarSort} onChange={saveSidebar} who={who} onWho={setWho} showWho={mp && !onlyMine} groups={issueGroups.names.length} bots={phoneTab === "bots"} />}
+            {(phoneTab === "tasks" || phoneTab === "bots") && (phoneTab === "bots" ? <SideSort sidebar={{ ...sidebarSort, sort: botSort }} onChange={(x) => setBotSort(x.sort)} who={who} onWho={setWho} showWho={mp && !onlyMine} bots /> : <SideSort sidebar={sidebarSort} onChange={saveSidebar} who={who} onWho={setWho} showWho={mp && !onlyMine} />)}
           </div>
         )}
         {phone && phoneTab === "tasks" && (
@@ -7660,7 +7678,7 @@ export function App() {
                 },
               ]}
             />
-            <SideSort sidebar={sidebarSort} onChange={saveSidebar} who={who} onWho={setWho} showWho={mp && !onlyMine} groups={issueGroups.names.length} bots={botsMode} />
+            {botsMode ? <SideSort sidebar={{ ...sidebarSort, sort: botSort }} onChange={(x) => setBotSort(x.sort)} who={who} onWho={setWho} showWho={mp && !onlyMine} bots /> : <SideSort sidebar={sidebarSort} onChange={saveSidebar} who={who} onWho={setWho} showWho={mp && !onlyMine} />}
           </div>
         )}
         {botsMode && !query.trim() && (
@@ -7774,9 +7792,9 @@ export function App() {
         {folderPick && (
           <FolderPick
             at={folderPick}
-            sidebar={sidebarSort}
+            sidebar={projSide}
             taskId={folderPick.taskId}
-            onMove={(f) => saveSidebar(moveToFolder(sidebarSort, folderPick.taskId, f))}
+            onMove={(f) => moveChat(folderPick.taskId, f)}
             onClose={() => setFolderPick(null)}
           />
         )}
@@ -7804,6 +7822,8 @@ export function App() {
                 });
                 const pinnedBots = sortedActiveBots.filter((t) => isPinned(t, pinWho()));
                 const restBots = sortedActiveBots.filter((t) => !isPinned(t, pinWho()));
+                // One list: every Bot, pinned first, no folders.
+                if (botSort === "list") return <>{[...pinnedBots, ...restBots].map((t) => rowFor(t, null, false, botPathOf(t)))}</>;
                 // One folder tree: projects (bot.company), their subfolders (bot.unit), Bots in each.
                 type BotFolder = { path: string; name: string; rows: Task[]; kids: BotFolder[] };
                 const nodes = new Map<string, BotFolder>();
@@ -7964,6 +7984,58 @@ export function App() {
             <Empty className="side-empty">
               {query ? tr("No chat here matches “{q}”.", { q: query.trim() }) : tr(EMPTY[listTab][0])}
             </Empty>
+          ) : folderSort && !query.trim() ? (
+            // Projects: a folder heading per project (the groups are projects too), folded per device like the Bots'.
+            (() => {
+              const counts = new Map<string, number>();
+              let cur: string | null = null;
+              for (const { head } of sections) {
+                if (head !== null) cur = head;
+                if (cur !== null) counts.set(cur, (counts.get(cur) ?? 0) + 1);
+              }
+              return sidebarRows.map((row) => {
+                if ("task" in row) return rowFor(row.task, null, false);
+                if (row.head === PINNED_HEAD || row.head === REST_HEAD || row.head === WORKING_HEAD)
+                  return <div key={`head-${row.head}`} className="side-group">{tr(row.head === PINNED_HEAD ? "Pinned" : row.head === WORKING_HEAD ? "Working" : "Tasks")}</div>;
+                const id = row.projectId;
+                const open = !id || !collapsedProjects.has(id);
+                const head = row.head;
+                return (
+                  <div key={`proj-${head}`} className={`side-bot-group side-chat-project${open ? " open" : ""}`}>
+                    <div className={`side-bot-group-head${dropOn === head ? " drop" : ""}`}>
+                      <button
+                        type="button"
+                        className="side-bot-group-toggle"
+                        aria-expanded={id ? open : undefined}
+                        onDragOver={(e) => (e.preventDefault(), setDropOn(head))}
+                        onDragLeave={() => setDropOn(null)}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          setDropOn(null);
+                          const tid = e.dataTransfer.getData("text/x-taskdesk-task");
+                          if (tid) moveChat(tid, head === NO_FOLDER ? null : head);
+                        }}
+                        onClick={() => {
+                          if (!id) return;
+                          setCollapsedProjects((c) => {
+                            const n = new Set(c);
+                            if (n.has(id)) n.delete(id);
+                            else n.add(id);
+                            return n;
+                          });
+                          window.setTimeout(checkListCut, 240);
+                        }}
+                      >
+                        <span className="side-bot-group-icon"><I.folder /></span>
+                        <span className="side-bot-group-label">{head === NO_FOLDER ? tr(NO_FOLDER) : head}</span>
+                        <span className="side-drawer-n thin">{counts.get(head) ?? 0}</span>
+                        {id && <span className="side-drawer-chev"><I.chevron /></span>}
+                      </button>
+                    </div>
+                  </div>
+                );
+              });
+            })()
           ) : (
             sections.map(({ t, head }) => rowFor(t, head, !phone && !!query.trim()))
           )}
