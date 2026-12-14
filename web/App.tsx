@@ -8190,6 +8190,7 @@ export function App() {
             ] as const).map(([id, label, icon, n]) => {
               const Ic = I[icon];
               return (
+                // design-lint: allow one third of the tile row, styled as a Settings-card cell (css/phone-tiles.css)
                 <button key={id} type="button" className="phone-tile" onClick={() => switchTab(id)}>
                   <Ic />
                   <span className="phone-tile-label">{tr(label)}</span>
