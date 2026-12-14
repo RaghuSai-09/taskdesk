@@ -7,7 +7,7 @@ import { dropRef, goneRefs, imageRef, insertRef, refParts, splitAttachments } fr
 import { DictationState, useDictationBox, useVoice, VoiceBar, VoiceError, VoiceHead, VoiceLive, VoiceMic, VOICE_CANCEL, VOICE_RETRY, isVoiceCancelKey, isVoiceKey, isVoiceRetryKey } from "./Voice.tsx";
 import { around, dictate, takeWorking, type Dictated } from "./voicetext.ts";
 import { cancelableVoice, retryableVoice, type Recording } from "./voice.ts";
-import { Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { newMarkIndex, readSeen, saveSeen, seenNow } from "./newmark.ts";
 import { workingText } from "./working.ts";
 import { canResume, TaskActions } from "./optimistic.ts";
@@ -40,7 +40,7 @@ import { record } from "./undo.ts";
 import { isServerMode } from "./mode.ts";
 import { WidgetCard } from "./Widget.tsx";
 import { widgetVersions } from "./widget.ts";
-import { appPage, linkChoice, openLink, openLinkAs, previewLink } from "./links.ts";
+import { appPage, linkChoice, openExternal, openLink, openLinkAs, previewLink, safeHref } from "./links.ts";
 import { LinkChoicePopup } from "./LinkChoice.tsx";
 import { Lightbox, isVideo, mediaSrc } from "./Lightbox.tsx";
 import { providerCliName, useModels } from "./Models.tsx";
@@ -63,7 +63,7 @@ import { ModelTrigger } from "./ModelPicker.tsx";
 import { OPEN_FIND } from "./find.ts";
 import { FolderRefPicker } from "./FolderRef.tsx";
 import { atTrigger, insertFolder } from "./folderrefs.ts";
-import { QUICK_EMOJI, reactionChips } from "./reactions.ts";
+import { QUICK_EMOJI, reactionChips, toggleReaction, type Reaction } from "./reactions.ts";
 import { getLang, serverText, uiLocale, translate, useT, useTN, whenAt } from "./i18n.ts";
 import { citedEvent, repliesTo, splitCite } from "./cite.ts";
 import { SLASH_RUN, SlashMenu, type SlashRunDetail } from "./SlashMenu.tsx";
@@ -609,8 +609,11 @@ export function MediaList({ paths, tiles, picked, captions }: { paths: string[];
 
 export function LinkChips({ links: all }: { links: Link[] }) {
   const tr = useT();
-  // Artifacts get their own card above.
-  const links = all.filter((l) => !isArtifact(l.url));
+  // Artifacts get their own card above; unsafe URL schemes (javascript:, data:, …) are dropped.
+  const links = all.flatMap((l) => {
+    const url = safeHref(l.url);
+    return url && !isArtifact(url) ? [{ label: l.label, url }] : [];
+  });
   if (!links.length) return null;
   // A page of Taskdesk itself (#/settings/connectors, #/todos, …): opens here in the app. As a web link it went to a new
   // window or the server browser, where nothing opened.
@@ -631,8 +634,8 @@ export function LinkChips({ links: all }: { links: Link[] }) {
       </>
     );
   }
-  // Server mode: a click asks where to open the link (the server browser or the browser on this device), unless the
-  // person told it to remember. ⌥-click or a right click always asks.
+  // Server mode: a click asks where to open the link (the server browser, the browser on this device or, in the
+  // desktop app, the preview), unless the person told it to remember. ⌥-click or a right click always asks.
   if (isServerMode()) return <ChoiceChips links={links} />;
   return (
     <div className="links" data-tip={tr("All links of this task · L")}>
@@ -1103,12 +1106,13 @@ function actTime(at: number): string {
 function PageCard({ ev }: { ev: Ev<"activity"> }) {
   const tr = useT();
   const [copied, setCopied] = useState(false);
-  const url = ev.url ?? "";
-  let host = url;
+  const url = safeHref(ev.url) ?? "";
+  let host = url || ev.url || "";
   try {
-    host = new URL(url).host || url;
+    host = new URL(url).host || host;
   } catch {}
   const open = () => {
+    if (!url) return;
     if (ev.where === "browser" && isServerMode()) openLinkAs(url, "server");
     else if (!previewLink({ label: ev.label ?? "", url })) openLink(url);
   };
@@ -1121,9 +1125,11 @@ function PageCard({ ev }: { ev: Ev<"activity"> }) {
           {ev.where === "browser" ? tr("{host}, opened in the browser", { host }) : tr("{host}, opened in the preview", { host })} · {actTime(ev.at)}
         </span>
       </span>
-      <Button size="sm" onClick={open}>
-        {tr("Open")}
-      </Button>
+      {url && (
+        <Button size="sm" onClick={open}>
+          {tr("Open")}
+        </Button>
+      )}
       <span className="pgc-more">
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -1132,12 +1138,14 @@ function PageCard({ ev }: { ev: Ev<"activity"> }) {
             </IconButton>
           </DropdownMenuTrigger>
           <DropdownMenuContent>
-            <DropdownMenuItem onSelect={() => void navigator.clipboard.writeText(url).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); })}>
+            <DropdownMenuItem onSelect={() => void navigator.clipboard.writeText(url || ev.url || "").then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); })}>
               <I.copy /> {tr("Copy link")}
             </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => window.open(url, "_blank", "noreferrer")}>
-              <I.external /> {tr("Open in a new tab")}
-            </DropdownMenuItem>
+            {url && (
+              <DropdownMenuItem onSelect={() => void openExternal(url, "noreferrer")}>
+                <I.external /> {tr("Open in a new tab")}
+              </DropdownMenuItem>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
         {copied && <span className="pgc-copied">{tr("Copied")}</span>}
@@ -1234,9 +1242,33 @@ function ReactPicker({ onPick, small }: { onPick: (emoji: string) => void; small
 }
 
 /** The reactions under a message: one chip per emoji with its count (a click toggles mine) and a smiley to add one. */
+/** My reactions on their way to the server, per message: shown at once on top of the message's own (toggleReaction is
+ *  idempotent, so the server's update meeting them changes nothing). */
+let pendingReacts: Record<string, { emoji: string; on: boolean }[]> = {};
+const reactListeners = new Set<() => void>();
+function setPendingReact(eventId: string, emoji: string, on: boolean): () => void {
+  const item = { emoji, on };
+  pendingReacts = { ...pendingReacts, [eventId]: [...(pendingReacts[eventId] ?? []).filter((x) => x.emoji !== emoji), item] };
+  reactListeners.forEach((f) => f());
+  return () => {
+    const rest = (pendingReacts[eventId] ?? []).filter((x) => x !== item);
+    pendingReacts = { ...pendingReacts, [eventId]: rest };
+    reactListeners.forEach((f) => f());
+  };
+}
+const subscribeReacts = (f: () => void) => (reactListeners.add(f), () => void reactListeners.delete(f));
+/** A message's reactions with my pending ones applied. */
+function useShownReactions(ev: ChatEvent): Reaction[] | undefined {
+  const pending = useSyncExternalStore(subscribeReacts, () => pendingReacts[ev.id]);
+  if (!pending?.length) return ev.reactions;
+  const who = isMultiplayer() ? myId() ?? undefined : undefined;
+  return pending.reduce<Reaction[]>((list, p, i) => toggleReaction(list, { emoji: p.emoji, by: "person", ...(who ? { who } : {}) }, p.on, i), ev.reactions ?? []);
+}
+
 function ReactionChips({ ev, can, onToggle }: { ev: ChatEvent; can: boolean; onToggle: (emoji: string, on: boolean) => void }) {
   const tr = useT();
-  const chips = reactionChips(ev.reactions, isMultiplayer() ? myId() ?? undefined : undefined);
+  const shown = useShownReactions(ev);
+  const chips = reactionChips(shown, isMultiplayer() ? myId() ?? undefined : undefined);
   if (!chips.length) return null;
   return (
     <div className="react-chips">
@@ -1575,6 +1607,7 @@ export function Chat(props: {
   /** Edit on a message that did not get through: out of the chat, its text back into the reply box. */
   onDiscardUnsent?: (eventId: string) => string | null;
   onArchive: () => void;
+  onUndo: () => void;
   /** Phone width: the chat is a page of its own; this goes back to the list (the back chevron). */
   onBack?: () => void;
   /** `note`: the reply box's text along with the step ("option + note"). */
@@ -2228,7 +2261,14 @@ export function Chat(props: {
   const live = task.status !== "archived";
   // Reactions (reactions.ts): whoever may write in the thread; the server checks it again.
   const canReact = live && !task.incognito && (isMine(task) || !isMultiplayer() || !!task.bot);
-  const react = (eventId: string, emoji: string, on: boolean) => void api.react(task.id, eventId, emoji, on).catch((e: Error) => flashNote(e.message));
+  const react = (eventId: string, emoji: string, on: boolean) => {
+    // The chip changes at once (pendingReacts); the server's update of the message follows, a refusal takes it back.
+    const undo = setPendingReact(eventId, emoji, on);
+    void api.react(task.id, eventId, emoji, on).then(
+      () => setTimeout(undo, 3000),
+      (e: Error) => (undo(), flashNote(e.message)),
+    );
+  };
   // A shell block's Run (md.tsx): the command runs in the app's terminal, in the task's folder (like a card's command).
   const runBlock = live && !task.incognito ? (command: string) => props.onCommand({ label: command.split("\n")[0].slice(0, 80), command }) : undefined;
   const lastItem = items[items.length - 1];
@@ -2731,9 +2771,7 @@ export function Chat(props: {
           {task.placeWait && (
             <span className="chip wait-chip" title={tr("Waiting for room: {reason}", { reason: task.placeWait.reason })}>
               <span className="chip-text">{tr("Waiting for room")}</span>
-              <Button variant="ghost" size="sm" className="wait-start" onClick={() => void api.startNow(task.id).catch(() => {})} tip={tr("Start now on this server · S")}>
-                {tr("Start now")}
-              </Button>
+              <StartNowButton taskId={task.id} />
             </span>
           )}
           {isMultiplayer() && task.owner && !isMine(task) && (
@@ -2904,7 +2942,7 @@ export function Chat(props: {
                 scroll.follow();
                 props.onPick?.(reply, askId, note);
               }}
-              onProposal={(reply, askId) => void props.onReply(reply, "continue", askId)}
+              onProposal={(reply, askId) => props.onReply(reply, "continue", askId)}
               onAnswer={(reply, askId) => {
                 scroll.follow();
                 void props.onReply(reply, "continue", askId);
@@ -2913,6 +2951,7 @@ export function Chat(props: {
               onExplain={onExplain}
               onRemind={props.onRemind}
               onArchive={props.onArchive}
+              onUndo={props.onUndo}
               onNext={(i, note) => {
                 if (note) {
                   setDraft("");
@@ -3212,4 +3251,28 @@ function StreamBubble({ taskId, scrollRef, stick }: { taskId: string; scrollRef:
   const text = useStream(taskId);
   useEffect(() => stickToEnd(scrollRef.current, () => !!stick.current), [text, scrollRef, stick]);
   return text ? <Md text={text} className="msg-agent streaming" /> : null;
+}
+
+/** "Start now" on a task that waits for room: it shimmers until the server took it, and a refusal shows as a toast. */
+function StartNowButton({ taskId }: { taskId: string }) {
+  const tr = useT();
+  const [busy, setBusy] = useState(false);
+  return (
+    <Button
+      variant="ghost"
+      size="sm"
+      className="wait-start"
+      busy={busy}
+      onClick={() => {
+        setBusy(true);
+        api
+          .startNow(taskId)
+          .catch((e: Error) => flashNote(e.message))
+          .finally(() => setBusy(false));
+      }}
+      tip={tr("Start now on this server · S")}
+    >
+      {tr("Start now")}
+    </Button>
+  );
 }
