@@ -188,10 +188,9 @@ struct TaskListView: View {
             push.priorityCard = nil
             Task { await store.refresh() }
         }
-        // The tracker went away (an older server after a switch): back to Tasks instead of an empty tab.
-        .onChange(of: store.issueList == nil) { _, gone in if gone && tab == .issues { tab = .todos } else if !gone && tab == .todos { tab = .issues } }
-        // Bots turned off (or another server without them): back to Chats instead of an empty tab.
-        .onChange(of: botsOn) { _, on in if !on && tab == .bots { tab = .tasks } }
+        // A tab whose content went away (the tracker on an older server, Bots turned off): another tab instead of an empty
+        // one. One modifier, so this long chain stays quick for the type checker.
+        .modifier(TabFallbacks(hasIssues: store.issueList != nil, botsOn: botsOn, tab: $tab))
         .background { keyboardShortcuts }
         // The tab bar stays under an open chat, as in Apple's apps. It does not shrink on scroll
         // (`tabBarMinimizeBehavior`): on the closed iPhone Duo the bar lives in the side strip, and the shrunk bar left
@@ -1899,6 +1898,20 @@ struct WhoFilter: View {
 }
 
 /// TaskListView's server switch effects: the Add server… sheet and the reset when another server became current.
+/// A tab whose content went away: the tracker (an older server after a switch) back to the plain To-dos and the other
+/// way, and Bots turned off (or another server without them) back to Chats.
+private struct TabFallbacks: ViewModifier {
+    let hasIssues: Bool
+    let botsOn: Bool
+    @Binding var tab: MainTab
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: hasIssues) { _, has in if !has && tab == .issues { tab = .todos } else if has && tab == .todos { tab = .issues } }
+            .onChange(of: botsOn) { _, on in if !on && tab == .bots { tab = .tasks } }
+    }
+}
+
 private struct ServerSwitchEffects: ViewModifier {
     let store: Store
     let current: String?
