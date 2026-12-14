@@ -407,7 +407,8 @@ export function BotsBoard({ bots: all, archived = [], now, onOpen, onHire, onSet
         <div className="bots-filter-bar">
           <div className={`bots-filter-search${botQuery ? " on" : ""}`}>
             <I.search />
-            <input
+            <Input
+              bare
               value={botQuery}
               onChange={(e) => setBotQuery(e.target.value)}
               placeholder={tr("Filter Bots…")}
@@ -415,33 +416,33 @@ export function BotsBoard({ bots: all, archived = [], now, onOpen, onHire, onSet
               spellCheck={false}
             />
             {botQuery && (
-              <button type="button" className="bots-filter-clear" aria-label={tr("Clear filter")} onClick={() => setBotQuery("")}>
+              <IconButton size="xs" className="bots-filter-clear" label={tr("Clear filter")} onClick={() => setBotQuery("")}>
                 <I.close />
-              </button>
+              </IconButton>
             )}
           </div>
           <div className="bots-filter-chips" role="group" aria-label={tr("Filter Bots")}>
             {groupOptions.length > 1 && (
               <>
-                <button type="button" className={`bots-chip${botGroup === "all" ? " on" : ""}`} onClick={() => setBotGroup("all")}>
+                <Chip on={botGroup === "all"} onClick={() => setBotGroup("all")}>
                   {tr("All")}
-                </button>
+                </Chip>
                 {groupOptions.map((g) => (
-                  <button key={g} type="button" className={`bots-chip${botGroup === g ? " on" : ""}`} onClick={() => setBotGroup(botGroup === g ? "all" : g)}>
+                  <Chip key={g} on={botGroup === g} onClick={() => setBotGroup(botGroup === g ? "all" : g)}>
                     {groupName(g)}
-                  </button>
+                  </Chip>
                 ))}
               </>
             )}
             {anyNeeds && (
-              <button type="button" className={`bots-chip${botState === "needs" ? " on" : ""}`} onClick={() => setBotState(botState === "needs" ? "all" : "needs")}>
+              <Chip on={botState === "needs"} onClick={() => setBotState(botState === "needs" ? "all" : "needs")}>
                 {tr("Needs you")}
-              </button>
+              </Chip>
             )}
             {anyWorking && (
-              <button type="button" className={`bots-chip${botState === "working" ? " on" : ""}`} onClick={() => setBotState(botState === "working" ? "all" : "working")}>
+              <Chip on={botState === "working"} onClick={() => setBotState(botState === "working" ? "all" : "working")}>
                 {tr("Working")}
-              </button>
+              </Chip>
             )}
           </div>
         </div>

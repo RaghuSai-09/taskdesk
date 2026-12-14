@@ -7812,7 +7812,7 @@ export function App() {
         {botsMode && !query.trim() && (
           <div className="side-bots-bar">
             <Button
-              variant="outline"
+              variant="ghost"
               size={phone ? "md" : "sm"}
               className="side-bots-btn"
               onClick={() => setHire({})}
@@ -7822,7 +7822,7 @@ export function App() {
               <span>{tr("New Bot")}</span>
             </Button>
             <Button
-              variant="outline"
+              variant="ghost"
               size={phone ? "md" : "sm"}
               className={`side-bots-btn${botsBoard && !creating ? " on" : ""}`}
               onClick={showBoard}
@@ -7981,6 +7981,7 @@ export function App() {
                     <div key={n.path} className={`side-bot-group${open ? " open" : ""}${depth ? " sub" : ""}`} style={{ "--depth": depth } as CSSProperties}>
                       {n.path === NO_FOLDER ? (
                         <div className={`side-bot-group-head${isProjDrop ? " drop" : ""}`}>
+                          {/* design-lint: allow a sidebar folder/drawer head toggle, styled like the sidebar rows (css/sidebar-sections.css) */}
                           <button
                             type="button"
                             className="side-bot-group-toggle"
@@ -8036,6 +8037,7 @@ export function App() {
                           onRename={(name) => renameBotFolder(n.path, name)}
                           onDelete={() => deleteBotFolder(n.path)}
                         >
+                          {/* design-lint: allow a sidebar folder/drawer head toggle, styled like the sidebar rows (css/sidebar-sections.css) */}
                           <button
                             type="button"
                             className="side-bot-group-toggle"
@@ -8131,6 +8133,7 @@ export function App() {
                 return (
                   <div key={`proj-${head}`} className={`side-bot-group side-chat-project${open ? " open" : ""}`}>
                     <div className={`side-bot-group-head${dropOn === head ? " drop" : ""}`}>
+                      {/* design-lint: allow a sidebar folder/drawer head toggle, styled like the sidebar rows (css/sidebar-sections.css) */}
                       <button
                         type="button"
                         className="side-bot-group-toggle"
@@ -8193,6 +8196,7 @@ export function App() {
                 const open = drawers.includes(g.id);
                 return (
                   <div key={g.id} className={`side-drawer${open ? " open" : ""}`}>
+                    {/* design-lint: allow a sidebar folder/drawer head toggle, styled like the sidebar rows (css/sidebar-sections.css) */}
                     <button
                       type="button"
                       className="side-drawer-head"
