@@ -7,10 +7,12 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cleanEnv } from './env.ts';
+import { GH_OUT_CAP, capOutput } from './capout.ts';
 import type { Person } from './people.ts';
 import { runAs } from './runas.ts';
 import { isServer } from './mode.ts';
-import { kitText } from './kit.ts';
+import { kitJson, kitText } from './kit.ts';
+import { INSTALL_URL, appFor, appProblem, ghCliFor, installUrl, loadToken, logout, setApp } from '../kit/lib/github.mjs';
 import { isMultiplayer, listPeople } from './people.ts';
 
 /** Where the kit is (its `taskdesk` command): on a server the copy every person can run, else this checkout's. */
@@ -25,13 +27,62 @@ export const kitDir = () => (isServer() ? '/opt/taskdesk/kit' : path.resolve(pat
 export const ghLoginCommand = () => `'${kitDir()}/bin/taskdesk' github login`;
 /** The same for an agent's card: `taskdesk` is on the PATH of every session. */
 export const GH_LOGIN_CARD = 'taskdesk github login';
-/** Where the person changes which repositories Taskdesk may use. */
-export const GH_REPOS_URL = 'https://github.com/apps/taskdesk-agents/installations/new';
+/** Where the person changes which repositories Taskdesk may use, with Taskdesk Agents (the default app; a person's own
+ *  app has its own page, `githubApp().installUrl`). */
+export const GH_REPOS_URL = INSTALL_URL;
+
+/** The GitHub App a person's sign-in uses: Taskdesk Agents, or their own (`taskdesk github app`, kit/lib/github.mjs). */
+export type GithubApp = { slug: string; clientId: string; own: boolean; installUrl: string; signedIn: boolean; changed?: boolean; signedOut?: boolean };
+
+/** The person's GitHub App, read by the kit as the person (multiplayer) or in process (one person: the same files). */
+export async function githubApp(person: Person | undefined): Promise<GithubApp> {
+  if (person) return (await kitJson(person, ['github', 'app'])) as GithubApp;
+  const app = appFor();
+  return { slug: app.slug, clientId: app.clientId, own: app.own, installUrl: installUrl(app), signedIn: !!loadToken() };
+}
+
+/** Sets the person's own GitHub App (`null`: back to Taskdesk Agents). Another app than the token's signs the person
+ *  out (the kit drops the token; a refresh token never goes to another client ID). Throws with the kit's words for a
+ *  slug or client ID that is not valid. */
+export async function setGithubApp(person: Person | undefined, app: { slug: string; clientId: string } | null): Promise<GithubApp> {
+  let out: GithubApp;
+  if (person) {
+    out = (await kitJson(person, app ? ['github', 'app', 'set', '--slug', app.slug, '--client-id', app.clientId] : ['github', 'app', 'reset'])) as GithubApp;
+  } else {
+    // gh as sessions run it (cleanEnv: the same PATH), not the service's own environment.
+    const r = setApp(app, { cli: ghCliFor(cleanEnv()) });
+    out = { slug: r.app.slug, clientId: r.app.clientId, own: r.app.own, installUrl: installUrl(r.app), signedIn: !!loadToken(), changed: r.changed, signedOut: r.signedOut };
+  }
+  forgetGithubLogin(person);
+  return out;
+}
+
+/** What a sign-out did: who was signed in, whether anything was, and the gh accounts still there (none when it worked). */
+export type GithubLogout = { signedOut: boolean; login: string | null; left: string[] };
+
+/** Signs the person out of GitHub (Settings › Connectors › GitHub › Sign out): `taskdesk github logout` as the person
+ *  (multiplayer: their own gh and token file in their home) or in process (one person: the same files). gh forgets its
+ *  github.com logins and the app's token goes; the GitHub App setting and the picked repositories stay. Throws when gh
+ *  still holds a login afterwards. */
+export async function githubLogout(person: Person | undefined): Promise<GithubLogout> {
+  try {
+    if (person) return (await kitJson(person, ['github', 'logout'])) as GithubLogout;
+    // gh as sessions run it (cleanEnv: the same PATH, so the same gh and its login), not the service's own environment.
+    const r = logout({ cli: ghCliFor(cleanEnv()) });
+    if (r.left.length) throw new Error(`gh is still signed in: ${r.left.join(', ')}. Run gh auth logout --hostname github.com in a terminal.`);
+    return r;
+  } finally {
+    forgetGithubLogin(person);
+  }
+}
+
+/** Why a slug or client ID is not valid, or null (the kit's own check, so the web and the kit say the same). */
+export const githubAppProblem = (app: { slug?: unknown; clientId?: unknown }): string | null => appProblem(app);
 
 /** The login name from `gh api user --jq .login` output; null for anything that is not one. */
 export function parseLogin(out: string): string | null {
   const l = out.trim().split('\n').pop()?.trim() ?? '';
-  return /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(l) ? l : null;
+  return /^(?=.{1,39}$)[A-Za-z0-9][A-Za-z0-9-]*(?:_[A-Za-z0-9]+)?$/.test(l) ? l : null;
 }
 
 /** Runs `gh api user` as the person (or the service's user); the login, or null (no gh, no login, offline). */
@@ -44,12 +95,11 @@ function whoAmI(person: Person | undefined): Promise<string | null> {
       } catch {
         return resolve(null);
       }
-      let out = '';
-      child.stdout?.on('data', (d: Buffer) => (out += d.toString()));
+      const out = capOutput(child, [child.stdout], GH_OUT_CAP);
       child.stderr?.resume();
       const timer = setTimeout(() => child.kill(), 15_000);
       child.once('error', () => (clearTimeout(timer), resolve(null)));
-      child.once('exit', (code) => (clearTimeout(timer), resolve(code === 0 ? parseLogin(out) : null)));
+      child.once('exit', (code) => (clearTimeout(timer), resolve(code === 0 && !out.over ? parseLogin(out.text) : null)));
       return;
     }
     execFile('gh', ['api', 'user', '--jq', '.login'], { env: cleanEnv(), timeout: 15_000 }, (err, out) => resolve(err ? null : parseLogin(String(out))));
@@ -67,8 +117,9 @@ export function githubLogin(person: Person | undefined, now = Date.now()): strin
   const c = cache.get(key);
   const old = !c || now - c.at > (c.login ? KNOWN_MS : FRESH_MS);
   if (old && !c?.run) {
-    const run = whoAmI(person).then((login) => {
-      cache.set(key, { at: Date.now(), login });
+    // A check that a sign-in or sign-out forgot meanwhile (forgetGithubLogin) must not put its old answer back.
+    const run: Promise<string | null> = whoAmI(person).then((login) => {
+      if (cache.get(key)?.run === run) cache.set(key, { at: Date.now(), login });
       return login;
     });
     cache.set(key, { at: c?.at ?? 0, login: c?.login ?? null, run });
@@ -87,10 +138,18 @@ export async function githubLoginSettled(person: Person | undefined, waitMs = 5_
 /** After a sign-in in the terminal: look again at once. */
 export const forgetGithubLogin = (person: Person | undefined) => void cache.delete(person?.id ?? '');
 
-/** Waits for the check that runs now (the first call has no answer yet). */
+/** Waits for the check that runs now (the first call has no answer yet). A check that a sign-in or sign-out dropped
+ *  meanwhile (forgetGithubLogin) does not count: its answer is old, so a fresh check runs and that one answers. */
 export async function githubLoginNow(person: Person | undefined): Promise<string | null> {
-  githubLogin(person);
-  return (await cache.get(person?.id ?? '')?.run) ?? cache.get(person?.id ?? '')?.login ?? null;
+  const key = person?.id ?? '';
+  for (let i = 0; i < 3; i++) {
+    githubLogin(person);
+    const run = cache.get(key)?.run;
+    if (run) await run;
+    const c = cache.get(key);
+    if (c && !c.run) return c.login;
+  }
+  return cache.get(key)?.login ?? null;
 }
 
 /** The app's user tokens last 8 hours: renew them before they end (`taskdesk github refresh`, a no-op for a login

@@ -13,7 +13,7 @@ const sl = await import('./sitelogins.ts');
 const sealed = await import('./sealed.ts');
 const op = await import('./onepass.ts');
 const flow = await import('./loginflow.ts');
-const { FILL_FN } = await import('./loginfill.ts');
+const { FILL_FN, sameSiteFrame } = await import('./loginfill.ts');
 const { _personOf, _openRequests, _phoneOnly } = await import('./routes/sitelogins.ts');
 
 // ---------- fakes ----------
@@ -267,6 +267,108 @@ test('the page function checks its own address again and fills only login fields
   assert.ok(!JSON.stringify(ok).includes('"p"'), 'the result never carries a value');
 });
 
+test('a child frame on the same registrable domain as the tab may get the login, nothing else (#1432)', () => {
+  assert.equal(sameSiteFrame('https://idmsa.apple.com/appleauth/auth/signin', 'appstoreconnect.apple.com'), 'idmsa.apple.com', "Apple's widget in App Store Connect");
+  assert.equal(sameSiteFrame('https://IDMSA.apple.com./x', 'AppStoreConnect.apple.com.'), 'idmsa.apple.com');
+  assert.equal(sameSiteFrame('https://idmsa.apple.com/', 'developer.apple.com'), 'idmsa.apple.com');
+  assert.equal(sameSiteFrame('https://accounts.example.com/', 'example.com'), 'accounts.example.com');
+  assert.equal(sameSiteFrame('https://login.other-site.com/', 'app.example.com'), undefined, 'another registrable domain');
+  assert.equal(sameSiteFrame('https://idmsa.apple.com/', 'evil.example'), undefined);
+  assert.equal(sameSiteFrame('http://idmsa.apple.com/', 'appstoreconnect.apple.com'), undefined, 'the frame is not https');
+  assert.equal(sameSiteFrame('https://apple.com.evil.io/', 'appstoreconnect.apple.com'), undefined, 'a lookalike');
+  assert.equal(sameSiteFrame('https://bob.github.io/', 'alice.github.io'), undefined, 'two tenants of a public suffix are two sites');
+  assert.equal(sameSiteFrame('https://evil.s3.amazonaws.com/', 'console.amazonaws.com'), undefined, 'a tenant under a deeper public suffix');
+  assert.equal(sameSiteFrame('https://evil.vercel.app/', 'good.vercel.app'), undefined);
+  assert.equal(sameSiteFrame('https://github.io/', 'github.io'), undefined, 'a public suffix itself is no site');
+  assert.equal(sameSiteFrame('https://localhost/', 'localhost'), undefined);
+  assert.equal(sameSiteFrame('https://192.0.2.1/', '192.0.2.1'), undefined);
+  assert.equal(sameSiteFrame('about:blank', 'appstoreconnect.apple.com'), undefined);
+  assert.equal(sameSiteFrame(undefined, 'appstoreconnect.apple.com'), undefined);
+  assert.equal(sameSiteFrame('https://idmsa.apple.com/', undefined), undefined, 'no checked tab host: no frame');
+  const mk = (type: string, name: string) => {
+    const el: Record<string, unknown> = { type, name, id: name, placeholder: '', autocomplete: '', disabled: false, readOnly: false, maxLength: -1, form: null, labels: [] };
+    el.getAttribute = () => null;
+    el.getBoundingClientRect = () => ({ width: 100, height: 20 });
+    el.focus = () => {};
+    el.dispatchEvent = () => {};
+    el.compareDocumentPosition = () => 4;
+    return el;
+  };
+  // `top`: the frame is the tab's page itself; else a child frame under these ancestor origins (nearest first).
+  const run = (opts: { top?: boolean; ancestors?: string[]; frameHost?: string; hostname?: string; tabSite?: string }) => {
+    const inputs = [mk('email', 'accountName'), mk('password', 'password')];
+    for (const i of inputs) Object.defineProperty(i, 'value', { value: '', writable: true, configurable: true });
+    const proto = {};
+    Object.defineProperty(proto, 'value', { set(this: { value: string }, v: string) { Object.defineProperty(this, 'value', { value: v, writable: true, configurable: true }); }, configurable: true });
+    class Ev { type: string; constructor(t: string) { this.type = t; } }
+    const win: Record<string, unknown> = {};
+    win.top = opts.top ? win : {};
+    const fn = new Function('location', 'document', 'getComputedStyle', 'HTMLInputElement', 'Event', 'KeyboardEvent', 'window', `return (${FILL_FN})(arguments[7]);`);
+    const r = fn({ hostname: opts.hostname ?? 'idmsa.apple.com', protocol: 'https:', ancestorOrigins: opts.ancestors ?? ['https://appstoreconnect.apple.com'] }, { querySelectorAll: () => inputs, querySelector: () => null }, () => ({ visibility: 'visible', display: 'block' }), { prototype: proto }, Ev, Ev, win,
+      { hosts: ['appstoreconnect.apple.com'], tabHost: 'appstoreconnect.apple.com', frameHost: 'frameHost' in opts ? opts.frameHost : 'idmsa.apple.com', tabSite: 'tabSite' in opts ? opts.tabSite : 'apple.com', username: 'u', password: 'p', submit: false });
+    return { r, typed: inputs.map((i) => i.value) };
+  };
+  const ok = run({});
+  assert.equal(ok.r.ok, true, "Apple's sign-in widget in App Store Connect is filled");
+  assert.deepEqual(ok.typed, ['u', 'p']);
+  const unlisted = run({ frameHost: undefined });
+  assert.equal(unlisted.r.error, 'host', 'without the frame host the server allowed the frame stays refused');
+  assert.equal(unlisted.r.frame, true);
+  assert.equal(unlisted.r.fields.password, true, 'it says it has a password field');
+  assert.deepEqual(unlisted.typed, ['', ''], 'nothing typed');
+  assert.ok(!JSON.stringify(unlisted.r).includes('"p"'));
+  assert.equal(run({ ancestors: ['https://evil.example'] }).r.error, 'host', 'the top page is not the checked tab host');
+  assert.equal(run({ ancestors: ['https://idmsa.apple.com', 'http://appstoreconnect.apple.com'] }).r.error, 'host', 'the top page is not https');
+  assert.equal(run({ ancestors: [] }).r.error, 'host', 'no ancestor origins: refused');
+  assert.equal(run({ ancestors: ['https://appstoreconnect.apple.com:8443'] }).r.ok, true, 'the host counts, like the server check, not the port');
+  assert.equal(run({ ancestors: ['https://appstoreconnect.apple.com.evil.io'] }).r.error, 'host', 'a lookalike top page');
+  assert.equal(run({ top: true }).r.error, 'host', 'the widget opened as the tab itself is not the checked host');
+  assert.equal(run({ top: true }).r.frame, undefined);
+  assert.equal(run({ hostname: 'idmsa.apple.com.evil.io' }).r.error, 'host', 'a lookalike frame host');
+  assert.equal(run({ hostname: 'login.apple.com' }).r.error, 'host', 'the frame moved to another host since the server allowed it');
+  assert.equal(run({ ancestors: ['https://widgets.other-site.com', 'https://appstoreconnect.apple.com'] }).r.error, 'host', 'a frame of the site nested in a third-party frame');
+  assert.equal(run({ ancestors: ['http://www.apple.com', 'https://appstoreconnect.apple.com'] }).r.error, 'host', 'a frame in between that is not https');
+  assert.equal(run({ ancestors: ['https://www.apple.com', 'https://appstoreconnect.apple.com'] }).r.ok, true, 'frames in between on the same site');
+  assert.equal(run({ tabSite: undefined }).r.error, 'host', 'without the site the server computed: refused');
+});
+
+test('the page function sends the form only to https on the same site, else fills and leaves it', () => {
+  const run = (action: string | null, formaction: string | null, req: Record<string, unknown> = {}) => {
+    const sent = { submit: 0, click: 0 };
+    const attr = (map: Record<string, string | null>) => (n: string) => map[n] ?? null;
+    const form: Record<string, unknown> = { getAttribute: attr({ action }), requestSubmit: () => sent.submit++ };
+    form.querySelector = () => btn;
+    const el = (type: string, name: string): Record<string, unknown> => ({
+      type, name, id: name, placeholder: '', autocomplete: '', disabled: false, readOnly: false, maxLength: -1, form, labels: [],
+      getAttribute: () => null, getBoundingClientRect: () => ({ width: 100, height: 20 }), focus: () => {}, dispatchEvent: () => {},
+      compareDocumentPosition: () => 4,
+    });
+    const inputs = [el('email', 'login'), el('password', 'password')];
+    const btn = { form, disabled: false, getAttribute: attr({ formaction }), getBoundingClientRect: () => ({ width: 100, height: 20 }), click: () => sent.click++ };
+    const proto = {};
+    Object.defineProperty(proto, 'value', { set(this: { value: string }, v: string) { Object.defineProperty(this, 'value', { value: v, writable: true, configurable: true }); }, configurable: true });
+    class Ev { type: string; constructor(t: string) { this.type = t; } }
+    const fn = new Function('location', 'document', 'getComputedStyle', 'HTMLInputElement', 'Event', 'KeyboardEvent', `return (${FILL_FN})(arguments[6]);`);
+    const href = 'https://login.example.com/signin';
+    const r = fn({ hostname: 'login.example.com', protocol: 'https:', href }, { querySelectorAll: () => inputs, querySelector: () => btn, baseURI: href }, () => ({ visibility: 'visible', display: 'block' }), { prototype: proto }, Ev, Ev,
+      { hosts: ['login.example.com'], tabHost: 'login.example.com', sites: ['example.com'], username: 'u', password: 'p', submit: true, ...req });
+    return { r, sent };
+  };
+  const same = run('/session', null);
+  assert.equal(same.r.submitted, true);
+  assert.equal(same.sent.click, 1);
+  assert.equal(run('https://auth.example.com/post', null).r.submitted, true, 'another host of the same registrable domain');
+  const away = run('https://collect.evil.io/steal', null);
+  assert.equal(away.r.ok, true, 'the fields are filled');
+  assert.equal(away.r.submitted, false);
+  assert.equal(away.sent.click + away.sent.submit, 0, 'nothing is sent');
+  assert.equal(away.r.notSent, 'https://collect.evil.io');
+  assert.equal(run('/session', 'https://collect.evil.io/x').r.submitted, false, "the button's formaction counts");
+  assert.equal(run('http://login.example.com/session', null).r.notSent, 'http://login.example.com', 'not https');
+  assert.equal(run('https://example.com.evil.io/', null).r.submitted, false, 'a lookalike');
+  assert.equal(run('https://other.example.com/', null, { sites: undefined }).r.submitted, false, 'without sites: only the tab and item hosts');
+});
+
 test('the page function knows TAN fields (TK smsTAN, label text) and no lookalike words', () => {
   const mk = (name: string, label: string) => {
     const el: Record<string, unknown> = { type: 'text', name, id: name, placeholder: '', autocomplete: 'off', disabled: false, readOnly: false, maxLength: 2147483647, form: null, labels: [{ textContent: label }] };
@@ -322,6 +424,36 @@ test('tier resolution: a free vault fills at once, nothing is asked', async () =
   // Only the free token was used, and only for the free vault.
   assert.ok(opCalls.every((c) => c.token === FREE_TOKEN));
   assert.ok(!r.text.includes(PASSWORD));
+});
+
+test('browser: login_fill asks for the browser named (server or computer), fills that tab, and says why a computer tab cannot be used', async () => {
+  await setup();
+  const b = browser('https://github.com/login');
+  const wheres: (string | undefined)[] = [];
+  const tabs: (import('./browser.ts').TaskTab | undefined)[] = [];
+  const deps: import('./loginflow.ts').FlowDeps = {
+    ...b.deps,
+    tab: async (_p, _t, _h, where) => (wheres.push(where), b.state.tab && { ...b.state.tab, where: where ?? 'server', taskId: 't1' }),
+    fill: async (p, t, req, tab) => (tabs.push(tab), b.deps.fill(p, t, req, tab)),
+  };
+  const r = await flow.loginFill(ctx, { reason: 'x', browser: 'computer' }, 'login', deps);
+  assert.ok(!r.isError, r.text);
+  assert.deepEqual(wheres, ['computer']);
+  assert.equal(tabs[0]?.where, 'computer', 'the fill gets the tab, so it goes to the computer');
+  assert.equal(b.state.fills[0].password, PASSWORD);
+  // Without a choice: the flow leaves it to the browser (the tab used last).
+  await flow.loginFill(ctx, { reason: 'x' }, 'login', deps);
+  assert.equal(wheres[1], undefined);
+  // No tab there: the text names the computer.
+  const none = await flow.loginFill(ctx, { reason: 'x', browser: 'computer' }, 'login', { ...deps, tab: async () => null });
+  assert.equal(none.isError, true);
+  assert.match(none.text, /browser_mac/);
+  // A reason the computer cannot be used (the tunnel profile) reaches the agent as it is; nothing is filled.
+  const n = b.state.fills.length;
+  const refused = await flow.loginFill(ctx, { reason: 'x', browser: 'computer' }, 'login', { ...deps, tab: async () => { throw new Error('cannot keep the password from agents'); } });
+  assert.equal(refused.isError, true);
+  assert.match(refused.text, /cannot keep the password/);
+  assert.equal(b.state.fills.length, n);
 });
 
 test('anti-phishing: a tab on a lookalike host gets nothing', async () => {
@@ -538,6 +670,20 @@ test('review fixes: tier changes need a remove first; at most a few requests per
   assert.throws(() => sl.requestLogin({ person: 'alice', taskId: 't30', taskTitle: 'x', reason: 'again', site: 'x.de', host: 'x.de', vaults: ['privat-auf-anfrage'] }, base + 9 * 60_000 - 1), /times in 10 minutes/);
 });
 
+test('a vault whose name gives the id of another (Cyrillic, Japanese, …) is refused, never replaces it', async () => {
+  await setup();
+  const first = `ops_${'C'.repeat(60)}`;
+  const second = `ops_${'D'.repeat(60)}`;
+  const token = path.join(process.env.TASKDESK_SECRETS_DIR!, 'onepassword', 'alice', 'vault');
+  sl.putVault('alice', { name: 'Личное', account: 'x', tier: 'free', token: first });
+  assert.throws(() => sl.putVault('alice', { name: 'Работа', account: 'y', tier: 'free', token: second }), /"Личное" is set up already with the same id as "Работа"/);
+  assert.equal(sl.vaultsOf('alice').find((v) => v.slug === 'vault')?.name, 'Личное');
+  assert.equal(fs.readFileSync(token, 'utf8'), first, 'the first vault keeps its token');
+  // The same vault set up again still replaces it.
+  sl.putVault('alice', { name: 'Личное', account: 'x', tier: 'free', token: second });
+  assert.equal(fs.readFileSync(token, 'utf8'), second);
+});
+
 test('the browser scrubs a filled password from everything agents get (evaluate, the sent form)', async () => {
   const { CdpMux } = await import('./cdpmux.ts');
   const { EventEmitter } = await import('node:events');
@@ -593,7 +739,7 @@ test("the app's approval card lists every kind of a task's approval: logins and 
   const vault = await import('./vault.ts');
   const sms = await import('./smscode.ts');
   const login = sl.requestLogin({ person: 'alice', taskId: 'card-t', taskTitle: 'Card check', reason: 'sign in', site: 'mybank.de', host: 'banking.mybank.de', vaults: ['privat-auf-anfrage'], item: { vault: 'privat-auf-anfrage', id: ids.bank, title: 'Bank' } }).grant;
-  const acc = vault.addAccount('alice', 'google', 'alice@example.com');
+  const acc = vault._addAccount('alice', 'google', 'alice@example.com');
   const prot = vault.request({ person: 'alice', taskId: 'card-t', taskTitle: 'Card check', account: acc, reason: 'read mails' });
   const code = sms.requestSms({ person: 'alice', taskId: 'card-t', taskTitle: 'Card check', reason: 'bank TAN', site: 'mybank.de', host: 'banking.mybank.de' }).req;
   const req = _openRequests('alice').find((r) => r.id === login.id)!;
@@ -601,7 +747,7 @@ test("the app's approval card lists every kind of a task's approval: logins and 
   assert.equal(req.onMac, false, 'no Mac here: only "Open on iPhone"');
   const only = _phoneOnly('alice').filter((r) => r.taskId === 'card-t');
   assert.deepEqual(only.map((r) => [r.kind, r.id]).sort(), [['protected', prot.id], ['sms', code.id]].sort());
-  assert.match(only.find((r) => r.kind === 'protected')!.what, /alice@example\.com \(read only\)/);
+  assert.match(only.find((r) => r.kind === 'protected')!.what, /^google-example \(alice@example\.com\) \(read only\)$/);
   assert.match(only.find((r) => r.kind === 'sms')!.what, /SMS code for mybank\.de/);
   sl.denyLogin('alice', login.id);
   vault.deny('alice', prot.id);
@@ -717,4 +863,16 @@ test('archived, deleted or handed over: the task\'s open requests close and its 
   assert.equal(sl.getLoginGrant(open.id)!.endedBy, 'task');
   await assert.rejects(sl.approveLogin('alice', open.id, {}, open.rev, fakeOp), /expired already/);
   assert.equal(sl.getLoginGrant(other.id)!.state, 'pending', 'another task keeps its request');
+});
+
+test('free-vault fill history survives a service restart and subsequent saves', async () => {
+  await setup();
+  sl.logFreeFill('alice', 't9', 'Sign in to GitHub', 'work', { item: 'GitHub', site: 'github.com', kind: 'login', status: 'ok' });
+  sl.logFreeFill('alice', 't9', 'Sign in to GitHub', 'work', { item: 'GitHub', site: 'github.com', kind: 'otp', status: 'ok' });
+  assert.equal(sl.freeFillsOf('alice').length, 2);
+  sl._restart();
+  // A later save (e.g. updating a person setting) must not drop the reloaded fills.
+  sl.setPhoneKey('alice', phone.pub, undefined);
+  sl._restart();
+  assert.equal(sl.freeFillsOf('alice').length, 2);
 });

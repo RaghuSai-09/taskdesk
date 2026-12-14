@@ -1,5 +1,5 @@
 // The server's state in a few words: the Server page of the phone apps (iPhone ServerView, Android ServerPage) and
-// the desktop app's Settings › General › Server. One rule, the same cases everywhere (serverinfo.cases.json, run by
+// the desktop app's Settings › Environments › Connection. One rule, the same cases everywhere (serverinfo.cases.json, run by
 // web/serverinfo.test.ts, ios/TaskdeskTests/ServerInfoTests.swift and Android's ServerInfoTest): change them together.
 
 /** What the phone and the web know of a server's updates (GET /api/server-update, the fields the words need). */
@@ -48,7 +48,30 @@ export function serverSummary(f: { offline?: boolean; update?: UpdateFacts | nul
   return tr("Connected");
 }
 
+/**
+ * An app's version as every app shows it (docs/RELEASING.md, "Version names"): the Taskdesk version, the same on the
+ * server, the desktop app, the iPhone and Android, and the build that counts up per platform: "0.3.3 (build 195)".
+ * Null without a version.
+ */
+export function appVersionLabel(version: string | null | undefined, build: string | number | null | undefined): string | null {
+  if (!version) return null;
+  return build === null || build === undefined || build === "" ? version : tr("{version} (build {build})", { version, build: String(build) });
+}
+
+/** The server's (or this computer's service's) version: the Taskdesk version and the commit it runs, its build. */
+export function serverVersionLabel(version: string | null | undefined, commit: string | null | undefined): string | null {
+  const c = commit ? commit.slice(0, 7) : "";
+  if (!version) return c || null;
+  return c ? `${version} · ${c}` : version;
+}
+
 /** How the app reaches the server: its own node on the Taskdesk network, or Tailscale. */
 export function connectionWord(mesh: boolean): string {
   return mesh ? tr("Taskdesk network") : "Tailscale";
+}
+
+/** The banner of the release before Tailscale goes (TAS-298): a device that reaches the server over Tailscale is told
+ *  to join the Taskdesk network, the only way in from the next release on. Remove with the Tailscale code (PR B). */
+export function tailscaleNotice(tailscale: boolean): string | null {
+  return tailscale ? tr("Taskdesk stops supporting Tailscale with the next release. Join this server's Taskdesk network now: on a device that is in already, make a code in Settings › Environments › Taskdesk network.") : null;
 }

@@ -294,3 +294,63 @@ test('review fixes: a Mac deny wins over an iPhone approval still fetching; a re
   const renamed = mac.readAsk({ ...ask2, vaultNames: { [SLUG]: 'Work' } })!;
   assert.deepEqual(renamed.vaultNames, { [SLUG]: `Work (${SLUG})` });
 });
+
+test('a key bound to the signed helper approves without the Computer guard; a key in the key file does not; linking keeps it bound', async () => {
+  setup();
+  guard = false;
+  try {
+    // Unbound (added by the phone at the pairing, or a helper built on the computer): nothing without the guard.
+    const g = ask('t5');
+    const { a, tokens } = macOpens(g);
+    await onMac.onMacLoginsEvent('alice', { t: 'logins-local', id: g.id, rev: a.rev, ok: true, tokens });
+    assert.equal(sl.getLoginGrant(g.id)!.state, 'pending');
+    assert.equal(onMac.macTrusted('alice'), false);
+    // The computer sets itself up with the signed helper: the same key, now known as bound.
+    sl.registerComputerKey('alice', { publicKey: macKey.pub, host: 'alices-mac', bound: true });
+    assert.equal(sl.macKeyOf('alice')!.bound, true);
+    assert.equal(onMac.macTrusted('alice'), true);
+    // The phone signs the key again (a new pairing that covers the same key): it stays bound.
+    const text = sl.macKeyText(macKey.pub);
+    sl.setMacKey('alice', { publicKey: macKey.pub, text, signature: phoneGuard.sign(text), sealed: {} });
+    assert.equal(sl.macKeyOf('alice')!.bound, true);
+    await onMac.onMacLoginsEvent('alice', { t: 'logins-local', id: g.id, rev: a.rev, ok: true, tokens });
+    assert.equal(sl.getLoginGrant(g.id)!.state, 'active');
+    // A helper that does not say bound never takes it away for the same key, and a new key starts unbound.
+    sl.registerComputerKey('alice', { publicKey: macKey.pub, host: 'alices-mac' });
+    assert.equal(sl.macKeyOf('alice')!.bound, true);
+    sl.registerComputerKey('alice', { publicKey: key().pub, host: 'alices-mac' }, true);
+    assert.equal(sl.macKeyOf('alice')!.bound, undefined);
+    assert.equal(onMac.macTrusted('alice'), false);
+  } finally {
+    guard = true;
+  }
+});
+
+test('the helper: the signed bundle is preferred over the one built here; logins-bind only when the helper can bind', async () => {
+  const saved = process.env.TASKDESK_LOGINS_HELPER;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'td-home-'));
+  const savedHome = process.env.HOME;
+  try {
+    delete process.env.TASKDESK_LOGINS_HELPER;
+    process.env.HOME = home;
+    fs.mkdirSync(path.join(home, '.taskdesk', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.taskdesk', 'bin', 'taskdesk-logins'), '', { mode: 0o755 });
+    assert.equal(mac.loginsHelperPath(), path.join(home, '.taskdesk', 'bin', 'taskdesk-logins'));
+    const signed = mac.signedHelperPath();
+    fs.mkdirSync(path.dirname(signed), { recursive: true });
+    fs.writeFileSync(signed, '', { mode: 0o755 });
+    assert.equal(mac.loginsHelperPath(), signed);
+    // What the helper's `pubkey` says decides, not the path (an ad hoc signed bundle has no keychain group).
+    mac._setHelper(async (args) => (args[0] === 'pubkey' ? { publicKey: null, bound: false, canBind: false } : { ok: false }));
+    assert.equal(await mac.refreshBind(), false);
+    assert.equal(mac.canBindHere(), false);
+    mac._setHelper(async (args) => (args[0] === 'pubkey' ? { publicKey: null, bound: false, canBind: true } : { ok: false }));
+    assert.equal(await mac.refreshBind(), true);
+    assert.equal(mac.canBindHere(), true);
+  } finally {
+    process.env.HOME = savedHome;
+    if (saved === undefined) delete process.env.TASKDESK_LOGINS_HELPER;
+    else process.env.TASKDESK_LOGINS_HELPER = saved;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

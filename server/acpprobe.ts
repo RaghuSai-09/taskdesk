@@ -9,23 +9,25 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { DATA_DIR } from './store.ts';
 import { cleanEnv } from './env.ts';
+import { STATUS_OUT_CAP, capOutput } from './capout.ts';
 import { isServer } from './mode.ts';
 import { getPerson, isMultiplayer } from './people.ts';
-import { runAs, type RunAsChild } from './runas.ts';
+import { engineRelay, runAs, type RunAsChild } from './runas.ts';
 import { Acp, rejectPermission, type AcpChild } from './antigravity.ts';
-import { ACP_SIGNED_OUT, agentEnv, learn, wrapperMode, type AcpAgentSpec, type AcpSession, type Learned } from './acpagents.ts';
+import { ACP_SIGNED_OUT, agentEnv, learn, readPlan, wrapperMode, type AcpAgentSpec, type AcpPlan, type AcpSession, type Learned } from './acpagents.ts';
 import type { OptionDescriptor } from '../web/modeloptions.ts';
+import { acpAuthMethods, type AcpAuthMethod } from './loginmethods.ts';
 
 // Fails closed: wherever several people share the machine, only the wrapper starts an agent (like agy and acpFlavor).
 const perPerson = () => isMultiplayer();
 
 /** The agent's CLI here: on a shared server the pinned one (the wrapper runs only that); else a person's own install
- *  first (~/.local/bin, Homebrew, the PATH), then the pinned one. TASKDESK_ACP_<ID>_BIN points a test at a stand-in. */
+ *  first (~/.local/bin, the agent's own folders in the home (`homeBins`), Homebrew, the PATH), then the pinned one. TASKDESK_ACP_<ID>_BIN points a test at a stand-in. */
 export function acpBin(spec: AcpAgentSpec): string | null {
   const override = process.env[`TASKDESK_ACP_${spec.id.toUpperCase().replace(/-/g, '_')}_BIN`];
   if (override) return fs.existsSync(override) ? override : null;
   if (perPerson()) return fs.existsSync(spec.system) ? spec.system : null;
-  const dirs = [path.join(os.homedir(), '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin', ...(process.env.PATH ?? '').split(':').filter(Boolean)];
+  const dirs = [path.join(os.homedir(), '.local/bin'), ...(spec.homeBins ?? []).map((d) => path.join(os.homedir(), d)), '/opt/homebrew/bin', '/usr/local/bin', ...(process.env.PATH ?? '').split(':').filter(Boolean)];
   for (const d of dirs) if (fs.existsSync(path.join(d, spec.bin))) return path.join(d, spec.bin);
   return fs.existsSync(spec.system) ? spec.system : null;
 }
@@ -39,17 +41,21 @@ export type AcpProcess = AcpChild & { exitCode: number | null; signalCode: NodeJ
  * Starts the agent's ACP server: as `person` through the wrapper (shared server; the wrapper sets its env and starts
  * its pinned file), else as this user with the service's keys left out. `args` default to the spec's.
  */
-export function acpSpawn(spec: AcpAgentSpec, person: string | null | undefined, o: { cwd?: string; unit?: string; args?: string[] } = {}): AcpProcess {
+export function acpSpawn(spec: AcpAgentSpec, person: string | null | undefined, o: { cwd?: string; unit?: string; args?: string[]; env?: Record<string, string>; relay?: boolean } = {}): AcpProcess {
   const args = o.args ?? spec.args;
   if (perPerson()) {
     const who = person ? getPerson(person) : undefined;
     if (!who) throw new Error('No person to run as.');
-    return runAs(who, wrapperMode(spec.id), args, { cwd: o.cwd ?? homeOf(who.linuxUser), ...(o.unit ? { unit: o.unit } : {}) }) as RunAsChild;
+    // A turn under the relay (runner.ts acpFlavor): the agent outlives a restart of the service.
+    if (o.relay && o.unit) return engineRelay(who, wrapperMode(spec.id), args, { cwd: o.cwd ?? homeOf(who.linuxUser), unit: o.unit, ...(o.env ? { secrets: o.env } : {}) }) as unknown as AcpProcess;
+    // `o.env`: the person's own key for this agent (providers.ts agentKeyEnv), a secret on stdin, never argv.
+    return runAs(who, wrapperMode(spec.id), args, { cwd: o.cwd ?? homeOf(who.linuxUser), ...(o.unit ? { unit: o.unit } : {}), ...(o.env ? { secrets: o.env } : {}) }) as RunAsChild;
   }
   const bin = acpBin(spec);
   if (!bin) throw new Error(notInstalled(spec));
   const base = Object.fromEntries(Object.entries(cleanEnv()).filter(([k]) => !/^ANTHROPIC_|^OPENROUTER_|^CLAUDE_CODE_OAUTH|^OPENAI_/.test(k))) as Record<string, string>;
-  const env = { ...base, ...agentEnv(spec, base.PATH ?? '') };
+  // `o.env`: the provider's own API key (KIRO_API_KEY, …; providers.ts agentKeyEnv).
+  const env = { ...base, ...agentEnv(spec, base.PATH ?? ''), ...(o.env ?? {}) };
   return spawn(bin, args, { cwd: o.cwd ?? os.homedir(), env, stdio: ['pipe', 'pipe', 'pipe'] });
 }
 
@@ -90,9 +96,9 @@ function load(person: string | null | undefined): Learned {
 /** What `person` knows of every agent (their picker's models and options). */
 export const learnedAll = (person: string | null | undefined): Learned => load(person);
 /** Keeps what one session of `agent` reported for `model` ('' = its default), in the person's own file. */
-export function remember(spec: AcpAgentSpec, s: AcpSession, model: string, person: string | null | undefined) {
+export function remember(spec: AcpAgentSpec, s: AcpSession, model: string, person: string | null | undefined, fresh = false) {
   const k = fileKey(person);
-  const next = learn(load(person), spec.id, s, model, spec);
+  const next = learn(load(person), spec.id, s, model, spec, fresh);
   learned.set(k, next);
   try {
     fs.mkdirSync(LEARNED_DIR, { recursive: true, mode: 0o700 });
@@ -104,22 +110,20 @@ export function remember(spec: AcpAgentSpec, s: AcpSession, model: string, perso
 export const learnedModels = (agent: string, person: string | null | undefined): { id: string; label: string }[] => load(person)[agent]?.models ?? [];
 
 /** A short command of the agent's CLI as the person (its sign-in check): exit 0 and the output. */
-export function acpRun(spec: AcpAgentSpec, person: string | null | undefined, args: string[], timeout = 15_000): Promise<{ ok: boolean; out: string }> {
+export function acpRun(spec: AcpAgentSpec, person: string | null | undefined, args: string[], timeout = 15_000, env?: Record<string, string>): Promise<{ ok: boolean; out: string }> {
   return new Promise((resolve) => {
     let child: AcpProcess;
     try {
-      child = acpSpawn(spec, person, { args });
+      child = acpSpawn(spec, person, { args, ...(env ? { env } : {}) });
     } catch (e) {
       return resolve({ ok: false, out: (e as Error).message });
     }
-    let out = '';
     child.stdin?.end();
-    child.stdout?.on('data', (d: Buffer) => (out += d.toString()));
-    child.stderr?.on('data', (d: Buffer) => (out += d.toString()));
+    const out = capOutput(child, [child.stdout, child.stderr], STATUS_OUT_CAP);
     const timer = setTimeout(() => child.kill('SIGTERM'), timeout);
     child.on('exit', (code: number | null) => {
       clearTimeout(timer);
-      resolve({ ok: code === 0, out: out.trim().slice(0, 2000) });
+      resolve({ ok: code === 0 && !out.over, out: out.text.trim().slice(0, 2000) });
     });
     child.on('error', (e: Error) => {
       clearTimeout(timer);
@@ -130,19 +134,41 @@ export function acpRun(spec: AcpAgentSpec, person: string | null | undefined, ar
 
 // ---- Status probe ----
 
-export type ProbeResult = { ok: boolean; signedOut?: boolean; error?: string; models: { id: string; label: string }[] };
+export type ProbeResult = { ok: boolean; signedOut?: boolean; error?: string; models: { id: string; label: string }[]; /** The sign-in's plan and usage (spec `plan`) */ plan?: AcpPlan };
 const probes = new Map<string, { at: number; r: ProbeResult }>();
+/** Probes on their way, by the same key: a check that comes in meanwhile waits for it instead of starting the agent again. */
+const probing = new Map<string, Promise<ProbeResult>>();
+/** The sign-in methods each agent named in its last `initialize` (loginmethods.ts), for the wizard's Sign in step. */
+const auths = new Map<string, AcpAuthMethod[]>();
+/** Per agent and person: one person's probe never decides the commands another person's wizard offers. */
+export const authMethodsOf = (agent: string, person: string | null | undefined): AcpAuthMethod[] => auths.get(`${agent}\0${person ?? ''}`) ?? [];
+/** The probe cache's key: agent, person, and the names of the env it ran with (a key changes the answer). */
+export const probeKey = (agent: string, person: string | null | undefined, env?: Record<string, string>) => `${agent}\0${person ?? ''}\0${env ? Object.keys(env).sort().join(',') : ''}`;
+/** Whether a cache key belongs to this agent (and person, when given). Pure, tested. */
+export const probeKeyOf = (k: string, agent: string, person?: string | null) => k.startsWith(person === undefined ? `${agent}\0` : `${agent}\0${person ?? ''}\0`);
 
 /**
  * One short session as the person: initialize, session/new in their home, close. Signed in and models when it works;
  * what the agent said when not. Kept 10 minutes per agent and person (a status check runs often).
  */
-export async function probe(spec: AcpAgentSpec, person: string | null | undefined, timeout = 45_000): Promise<ProbeResult> {
-  const key = `${spec.id}\0${person ?? ''}`;
+export async function probe(spec: AcpAgentSpec, person: string | null | undefined, timeout = 45_000, env?: Record<string, string>): Promise<ProbeResult> {
+  // With the provider's key (`env`) the answer differs: its own cache entry.
+  const key = probeKey(spec.id, person, env);
   const hit = probes.get(key);
   if (hit && Date.now() - hit.at < 10 * 60_000) return hit.r;
+  // The web asks for the providers and the setup at once (and another device may too): one agent for all of them.
+  const running = probing.get(key);
+  if (running) return running;
+  const run = probeNow(spec, person, key, timeout, env).finally(() => {
+    if (probing.get(key) === run) probing.delete(key);
+  });
+  probing.set(key, run);
+  return run;
+}
+
+async function probeNow(spec: AcpAgentSpec, person: string | null | undefined, key: string, timeout: number, env?: Record<string, string>): Promise<ProbeResult> {
   // An agent with a sign-in check of its own: no session without a sign-in (Kiro would open a browser login).
-  if (spec.status) {
+  if (spec.status && !env) {
     const st = await acpRun(spec, person, spec.status);
     if (!st.ok) {
       const r = { ok: false, signedOut: true, error: st.out.split('\n')[0]?.slice(0, 200), models: learnedModels(spec.id, person) };
@@ -152,7 +178,7 @@ export async function probe(spec: AcpAgentSpec, person: string | null | undefine
   }
   let child: AcpProcess;
   try {
-    child = acpSpawn(spec, person);
+    child = acpSpawn(spec, person, env ? { env } : {});
   } catch (e) {
     return { ok: false, error: (e as Error).message, models: [] };
   }
@@ -160,12 +186,15 @@ export async function probe(spec: AcpAgentSpec, person: string | null | undefine
   const timer = setTimeout(() => child.kill('SIGTERM'), timeout);
   let r: ProbeResult;
   try {
-    await acp.request('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
+    const init = await acp.request('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
+    auths.set(`${spec.id}\0${person ?? ''}`, acpAuthMethods(init));
     const cwd = perPerson() && person ? homeOf(getPerson(person)?.linuxUser ?? '') : os.homedir();
     const s = await acp.request<AcpSession>('session/new', { cwd, mcpServers: [] });
-    remember(spec, s, '', person);
+    remember(spec, s, '', person, true);
     if (s.sessionId) await Promise.race([acp.request('session/close', { sessionId: s.sessionId }).catch(() => null), new Promise((res) => setTimeout(res, 2000))]);
-    r = { ok: true, models: learnedModels(spec.id, person) };
+    // The plan and its usage (Grok: `_x.ai/billing`); an API key has none, and a missing answer only leaves it out.
+    const plan = spec.plan && !env ? readPlan(spec.plan.format, await Promise.race([acp.request(spec.plan.method, {}).catch(() => null), new Promise((res) => setTimeout(() => res(null), 8000))])) : null;
+    r = { ok: true, models: learnedModels(spec.id, person), ...(plan ? { plan } : {}) };
   } catch (e) {
     const text = `${(e as Error).message} ${acp.stderr.slice(-300)}`;
     r = { ok: false, signedOut: ACP_SIGNED_OUT.test(text), error: (e as Error).message.slice(0, 200), models: learnedModels(spec.id, person) };
@@ -192,10 +221,11 @@ export function openAgent(agent: string, person: string | null | undefined) {
  */
 export function mayProbe(spec: AcpAgentSpec, person: string | null | undefined): boolean {
   if (!perPerson()) return true;
-  const key = `${spec.id}\0${person ?? ''}`;
-  return opened.has(key) || probes.has(key) || !!load(person)[spec.id];
+  return opened.has(`${spec.id}\0${person ?? ''}`) || [...probes.keys()].some((k) => probeKeyOf(k, spec.id, person)) || !!load(person)[spec.id];
 }
 /** A sign-in or a finished turn: the next status check probes again (only for `person` when given). */
 export const forgetProbe = (agent: string, person?: string | null) => {
-  for (const k of probes.keys()) if (person === undefined ? k.startsWith(`${agent}\0`) : k === `${agent}\0${person ?? ''}`) probes.delete(k);
+  for (const k of [...probes.keys()]) if (probeKeyOf(k, agent, person)) probes.delete(k);
+  // A probe still on its way started before the sign-in: the next check starts a fresh one.
+  for (const k of [...probing.keys()]) if (probeKeyOf(k, agent, person)) probing.delete(k);
 };

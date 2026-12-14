@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ChatEvent } from './store.ts';
-import { afterCardCommand, answerNote, cardBeforeAnswer, closedNote, commandsLeft, leftNote, sudoCardError, usesSudo } from './asks.ts';
+import { afterCardCommand, answerNote, asksQuestion, cardBeforeAnswer, cardWithoutText, closedNote, commandNotShown, commandsLeft, leftNote, leftOutOfCard, leftOutText, replacedUnseen, sudoCardError, usesSudo, writeTextNow } from './asks.ts';
 
 const ask = (over: Partial<Extract<ChatEvent, { kind: 'ask' }>> = {}): ChatEvent => ({
   id: 'a1',
@@ -89,6 +89,19 @@ test('usesSudo: sudo at the start, on a later line or after ;, &&, ||, | and ins
     assert.equal(usesSudo(c), false, c);
 });
 
+test('usesSudo: sudo by its full path counts, as an argument or after a word it does not', () => {
+  for (const c of ['/usr/bin/sudo apt update', 'cd /tmp && /usr/bin/sudo make install', '~/bin/sudo true', './sudo -n true', 'echo $(/usr/sbin/sudo cat /etc/x)'])
+    assert.equal(usesSudo(c), true, c);
+  for (const c of [
+    'ls -la /usr/bin/sudo', // sudo named, not run
+    'which sudo',
+    'x/y sudo apt update', // a program called x/y, sudo only an argument
+    'env -u sudo apt update', // unsets a variable named sudo; apt runs
+    'bash -c "sudo apt update"', // out of scope, like backticks
+  ])
+    assert.equal(usesSudo(c), false, c);
+});
+
 test('sudoCardError: names the sudo commands for the terminal and the way out; Mac commands and plain ones pass', () => {
   const err = sudoCardError([{ command: 'ls' }, { command: 'sudo systemctl enable --now example-gateway' }], 'Alex');
   assert.ok(err);
@@ -97,6 +110,7 @@ test('sudoCardError: names the sudo commands for the terminal and the way out; M
   assert.doesNotMatch(err, /`ls`/);
   assert.match(err, /No card was shown/);
   assert.match(err, /for Alex to run as root in an SSH session/);
+  assert.ok(sudoCardError([{ command: '/usr/bin/sudo apt update' }], 'Alex'));
   assert.equal(sudoCardError([{ command: 'sudo true', where: 'mac' }], 'Alex'), null);
   assert.equal(sudoCardError([{ command: 'systemctl --user start x' }, { command: 'ls', where: 'server' }], 'Alex'), null);
   assert.equal(sudoCardError([], 'Alex'), null);
@@ -118,4 +132,85 @@ test('cardBeforeAnswer: a card right after the person’s question, without an a
   assert.equal(cardBeforeAnswer([user, tool, { ...said('x'), hidden: 'rewound' } as ChatEvent], ['u1']), true);
   // Message not found: no rule.
   assert.equal(cardBeforeAnswer([tool], ['u1']), false);
+});
+
+test('asksQuestion: a "?" or a question word without one', () => {
+  assert.equal(asksQuestion('Ich sehe den Befehl nicht, warum'), true, 'the 2026-12-10 case');
+  assert.equal(asksQuestion('Why not tomorrow?'), true);
+  assert.equal(asksQuestion('why is the card empty'), true);
+  assert.equal(asksQuestion('Done. Wo ist der Link'), true);
+  assert.equal(asksQuestion('Erledigt, bitte prüfen'), false);
+  assert.equal(asksQuestion('Go with EU'), false);
+  assert.equal(asksQuestion('Run `what` first'), false, 'code is not a question');
+});
+
+test('closedNote: a written question tells the agent to answer that question first', () => {
+  const card = { question: 'Did you run the command?', options: [{ label: 'Done' }, { label: 'Did not work' }] };
+  assert.match(closedNote(card, 'Ich sehe den Befehl nicht, warum', 'Alex'), /asks you something: answer exactly that first/);
+  assert.doesNotMatch(closedNote(card, 'It worked after a restart.', 'Alex'), /asks you something/);
+});
+
+test('commandNotShown: a card that asks to run a command it never shows', () => {
+  const ev = (kind: 'assistant' | 'user', text: string, id: string): ChatEvent => ({ id, at: 1, kind, text, ...(kind === 'user' ? { by: 'person' } : {}) }) as ChatEvent;
+  const base = [ev('user', 'Fix the channel', 'u1'), ev('assistant', 'Run the command above on your computer.', 'a1')];
+  const card = { question: 'Hast du den Befehl am Mac ausgeführt?' };
+  assert.match(commandNotShown(base, card, 'Alex') ?? '', /shows none/, 'the 2026-12-10 case');
+  assert.equal(commandNotShown(base, { ...card, commands: [{ label: 'Restart', command: 'taskdesk restart' }] }, 'Alex'), null, 'on the card');
+  assert.equal(commandNotShown(base, { ...card, context: 'Paste `taskdesk restart` into Terminal.' }, 'Alex'), null, 'in the context');
+  assert.equal(commandNotShown([...base, ev('assistant', 'Run:\n```bash\ntaskdesk restart\n```', 'a2')], card, 'Alex'), null, 'in the chat');
+  const older = [ev('assistant', '```bash\ntaskdesk restart\n```', 'a0'), ev('user', 'ok', 'u2')];
+  assert.match(commandNotShown(older, card, 'Alex') ?? '', /shows none/, 'only text since the last message counts');
+  assert.equal(commandNotShown(base, { question: 'Merge the PR?' }, 'Alex'), null, 'no command named');
+});
+
+test('replacedUnseen: a card the agent replaces before the person wrote anything after it leaves the chat', () => {
+  const ask = (id: string, at: number) => ({ id, at, kind: 'ask', question: 'Connect your mail and calendar?', options: [], links: [], commands: [] }) as unknown as ChatEvent;
+  const user = (id: string, at: number, by = 'person') => ({ id, at, kind: 'user', text: 'Later', by, mode: 'continue' }) as unknown as ChatEvent;
+  const tool = (id: string, at: number) => ({ id, at, kind: 'tool', name: 'Bash', summary: '', input: '' }) as unknown as ChatEvent;
+  // Three drafts in one turn: the first two go.
+  const turn = [user('u1', 1), ask('a1', 2), tool('t1', 3), ask('a2', 4)];
+  assert.equal(replacedUnseen(turn, { id: 'a1' }), true);
+  // Taskdesk's own notes and the orchestrator's answers are not the person.
+  assert.equal(replacedUnseen([...turn, user('s1', 5, 'system'), user('o1', 6, 'orchestrator')], { id: 'a1' }), true);
+  // The person wrote after it: it stays folded in the chat.
+  assert.equal(replacedUnseen([ask('a1', 2), user('u2', 3), ask('a2', 4)], { id: 'a1' }), false);
+  // A message the person took back does not count.
+  assert.equal(replacedUnseen([ask('a1', 2), { ...user('u2', 3), hidden: 'cancelled' } as ChatEvent, ask('a2', 4)], { id: 'a1' }), true);
+  assert.equal(replacedUnseen(turn, { id: 'gone' }), false);
+});
+
+test('leftOutOfCard: links and codes the chat above names but the card leaves out', () => {
+  const ev = (kind: string, text: string, by?: string) => ({ id: Math.random().toString(), at: 1, kind, text, ...(by ? { by, mode: 'continue' } : {}) }) as never;
+  const events = [
+    ev('assistant', 'old turn: https://old.example/x `OLD-CODE-1234`'),
+    ev('user', 'go on', 'person'),
+    ev('assistant', 'Open https://dashboard.stripe.com/confirm?t=abc and check `TNRK-RPHG`. I changed `web/App.tsx` with `pnpm test` in `queue`.'),
+  ];
+  assert.deepEqual(leftOutOfCard(events, { question: 'Approve it', context: 'Open the link' }), ['https://dashboard.stripe.com/confirm?t=abc', 'TNRK-RPHG']);
+  assert.deepEqual(leftOutOfCard(events, { question: 'Approve it', context: 'https://dashboard.stripe.com/confirm?t=abc\n\n`TNRK-RPHG`' }), []);
+  assert.deepEqual(leftOutOfCard(events, { question: 'Approve it', links: [{ url: 'https://dashboard.stripe.com/confirm?t=abc' }], context: 'Code: `TNRK-RPHG`' }), []);
+  assert.match(leftOutText(['TNRK-RPHG'], 'Tim'), /"TNRK-RPHG".*call ask_user again unchanged/s);
+});
+
+test('cardWithoutText: a card in a turn where no agent text reached the person (the 2026-12-13 lost table)', () => {
+  const user = { id: 'u1', at: 1, kind: 'user', text: 'Show me the wording for all versions', by: 'person', mode: 'continue' } as ChatEvent;
+  const bash = (id: string) => ({ id, at: 2, kind: 'tool', name: 'Bash', summary: 'node ct.mjs', input: '{}' }) as ChatEvent;
+  const said = (text: string, id = 's1') => ({ id, at: 3, kind: 'assistant', text }) as ChatEvent;
+  const earlier = said('An earlier turn’s answer.', 's0');
+  // The real case: two commands, then ask_user; the table was only in the agent's thinking.
+  assert.equal(cardWithoutText([earlier, user, bash('t1'), bash('t2')]), true);
+  // Text before the work counts: the person saw something of this turn.
+  assert.equal(cardWithoutText([user, said('Running the samples now.'), bash('t1')]), false);
+  // The table as text before the card: fine.
+  assert.equal(cardWithoutText([user, bash('t1'), said('| Schedule | Now |\n|---|---|\n| */5 | Every 5 min |')]), false);
+  // Blank or rewound text does not count.
+  assert.equal(cardWithoutText([user, said('  \n')]), true);
+  assert.equal(cardWithoutText([user, { ...said('x'), hidden: 'rewound' } as ChatEvent]), true);
+  // An orchestrator or system message does not start a new turn: the text before it is still in the chat.
+  const orch = { id: 'o1', at: 4, kind: 'user', text: 'Go on.', by: 'orchestrator', mode: 'continue' } as ChatEvent;
+  assert.equal(cardWithoutText([user, said('Here is the table …'), orch, bash('t3')]), false);
+  // No person message at all (a started task's brief comes as one): no rule.
+  assert.equal(cardWithoutText([bash('t1')]), false);
+  // The tool's answer says thinking never shows and asks for the closing text in full.
+  assert.match(writeTextNow('Tim'), /thinking.*never show.*End your turn with a chat text that holds it in full/s);
 });

@@ -9,10 +9,12 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { until } from './testuntil.ts';
+import WebSocket from 'ws';
 
 const data = fs.mkdtempSync(path.join(os.tmpdir(), 'td-authz-'));
 process.env.TASKDESK_DATA = data;
-const { can, actorPerson, deniedMessage, visibleTo, mcpTokenFor, mcpTokenOk, mcpAllowed, dropMcpToken, issuedMcpToken, restoreMcpToken, insideHome, canAttachTerminal, trackTerminal } = await import('./authz.ts');
+const { can, actorPerson, deniedMessage, visibleTo, mcpTokenFor, mcpTokenOk, mcpAllowed, dropMcpToken, issuedMcpToken, restoreMcpToken, openTurnMcpToken, turnMcpTokenOk, insideHome, canAttachTerminal, trackTerminal } = await import('./authz.ts');
 const { LOCAL_CTX } = await import('./ctx.ts');
 const { reloadPeople } = await import('./people.ts');
 const { mobileCtxFor, mobileTokenFor, mobileToken, mobileHandler } = await import('./mobile.ts');
@@ -134,6 +136,26 @@ describe('authz rules', () => {
     dropMcpToken('task3');
   });
 
+  test('per-turn mcp tokens: fresh per turn, separate from task token, dropped on close', () => {
+    const taskTok = mcpTokenFor('task4');
+    const a = openTurnMcpToken('task4');
+    const b = openTurnMcpToken('task4');
+    assert.ok(a.token.length >= 40);
+    assert.notEqual(a.token, taskTok);
+    assert.notEqual(a.token, b.token);
+    assert.equal(turnMcpTokenOk('task4', a.token), true);
+    assert.equal(turnMcpTokenOk('task4', b.token), true);
+    assert.equal(turnMcpTokenOk('task4', taskTok), false, 'task token is not a turn token');
+    assert.equal(turnMcpTokenOk('other', a.token), false);
+    assert.equal(mcpTokenOk('task4', a.token), false, 'turn token never works on hub /mcp');
+    assert.equal(mcpAllowed('task4', a.token), false);
+    a.close();
+    assert.equal(turnMcpTokenOk('task4', a.token), false);
+    assert.equal(turnMcpTokenOk('task4', b.token), true, 'closing one turn keeps another open');
+    dropMcpToken('task4');
+    assert.equal(turnMcpTokenOk('task4', b.token), false);
+  });
+
   test('home folders', () => {
     process.env.TASKDESK_PEOPLE_HOME = '/home';
     assert.equal(insideHome({ linuxUser: 'td-bob' }, '/home/td-bob/Source/x'), true);
@@ -141,6 +163,49 @@ describe('authz rules', () => {
     assert.equal(insideHome({ linuxUser: 'td-bob' }, '/home/td-bobby/x'), false);
     assert.equal(insideHome({ linuxUser: 'td-bob' }, '/home/td-bob/../td-ann'), false);
     delete process.env.TASKDESK_PEOPLE_HOME;
+  });
+
+  test('home folders follow symlinks to their real place', () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'td-homes-')));
+    const data = path.join(root, 'srv-data');
+    for (const d of ['td-ann/Source/app', 'td-bob/secret', 'srv-data']) fs.mkdirSync(path.join(root, d), { recursive: true });
+    const ann = { linuxUser: 'td-ann' };
+    const home = path.join(root, 'td-ann');
+    fs.symlinkSync(path.join(root, 'td-bob'), path.join(home, 'bob'));
+    fs.symlinkSync(data, path.join(home, 'data'));
+    fs.symlinkSync(path.join(home, 'Source', 'app'), path.join(home, 'app'));
+    fs.symlinkSync(path.join(root, 'nowhere'), path.join(home, 'dangling'));
+    process.env.TASKDESK_PEOPLE_HOME = root;
+    try {
+      // plain paths, as before
+      assert.equal(insideHome(ann, home), true);
+      assert.equal(insideHome(ann, path.join(home, 'Source', 'app')), true);
+      assert.equal(insideHome(ann, path.join(home, 'Source', 'new', 'deeper')), true, 'a folder not made yet');
+      // a symlink out of the home: refused, also below it and for a child that does not exist yet
+      assert.equal(insideHome(ann, path.join(home, 'bob')), false);
+      assert.equal(insideHome(ann, path.join(home, 'bob', 'secret')), false);
+      assert.equal(insideHome(ann, path.join(home, 'data')), false);
+      assert.equal(insideHome(ann, path.join(home, 'data', 'not-yet')), false);
+      // `..` after a link goes to the link target's parent (as the kernel reads it)
+      assert.equal(insideHome(ann, `${home}/bob/../td-bob`), false);
+      assert.equal(insideHome(ann, `${home}/app/../app`), true);
+      // a link whose target does not exist (could be made later): refused
+      assert.equal(insideHome(ann, path.join(home, 'dangling')), false);
+      assert.equal(insideHome(ann, path.join(home, 'dangling', 'x')), false);
+      // a symlink that stays inside the home: fine
+      assert.equal(insideHome(ann, path.join(home, 'app')), true);
+      assert.equal(insideHome(ann, path.join(home, 'app', 'src')), true);
+      // a home that is itself reached through a link (e.g. /home -> /data/home) still counts as the home
+      const linked = path.join(root, 'homes-link');
+      fs.symlinkSync(root, linked);
+      process.env.TASKDESK_PEOPLE_HOME = linked;
+      assert.equal(insideHome(ann, path.join(home, 'Source')), true);
+      assert.equal(insideHome(ann, path.join(linked, 'td-ann', 'Source')), true);
+      assert.equal(insideHome(ann, path.join(linked, 'td-ann', 'bob')), false);
+    } finally {
+      delete process.env.TASKDESK_PEOPLE_HOME;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -210,6 +275,14 @@ describe('phone tokens (mobile.ts)', () => {
       assert.equal(await get('/api/people'), 200);
       assert.equal(await get('/api/people', 'POST'), 404);
       assert.equal(await get('/api/people/ann'), 404);
+      // Profile pictures (avatars.ts): with the phone's token; a person without one answers 404.
+      const { setUpload } = await import('./avatars.ts');
+      setUpload('ann', Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(24, 1)]));
+      const pic = await fetch(`http://127.0.0.1:${port}/avatar/ann?v=1`, { headers: { authorization: `Bearer ${mobileTokenFor('bob')}` } });
+      assert.equal(pic.status, 200);
+      assert.equal(pic.headers.get('content-type'), 'image/png');
+      assert.equal(await get('/avatar/bob'), 404);
+      assert.equal((await fetch(`http://127.0.0.1:${port}/avatar/ann`)).status, 401, 'never without the token');
       // The usage overview reads the accounts; changing them stays off the phone.
       assert.equal(await get('/api/accounts?refresh=1'), 200);
       assert.equal(await get('/api/accounts/x/check', 'POST'), 404);
@@ -251,9 +324,22 @@ describe('phone tokens (mobile.ts)', () => {
       assert.ok(ids.includes(shared.id) && !ids.includes(chat.id));
       const annEvents = await fetch(`http://127.0.0.1:${port}/api/tasks/${chat.id}/events`, { headers: { authorization: `Bearer ${mobileTokenFor('ann')}` } });
       assert.equal(annEvents.status, 200);
+      // The open chat's poll: an unchanged chat answers 304 without a body (the phone keeps its copy).
+      const etag = annEvents.headers.get('etag');
+      assert.ok(etag);
+      const again = await fetch(`http://127.0.0.1:${port}/api/tasks/${chat.id}/events`, { headers: { authorization: `Bearer ${mobileTokenFor('ann')}`, 'if-none-match': etag } });
+      assert.equal(again.status, 304);
       // The phone apps read the chat from /api/bots (the Personal Assistant), never in the task list, also its owner.
       const annIds = (await (await fetch(`http://127.0.0.1:${port}/api/tasks`, { headers: { authorization: `Bearer ${mobileTokenFor('ann')}` } })).json()).map((t: { id: string }) => t.id);
       assert.ok(annIds.includes(shared.id) && !annIds.includes(chat.id));
+      // The approval popup's poll of the protected accounts (vault route, phone listener only): a 304 while unchanged.
+      const vault = await fetch(`http://127.0.0.1:${port}/api/vault`, { headers: { authorization: `Bearer ${mobileTokenFor('bob')}` } });
+      assert.equal(vault.status, 200);
+      const vaultTag = vault.headers.get('etag');
+      assert.ok(vaultTag);
+      const vaultAgain = await fetch(`http://127.0.0.1:${port}/api/vault`, { headers: { authorization: `Bearer ${mobileTokenFor('bob')}`, 'if-none-match': vaultTag } });
+      assert.equal(vaultAgain.status, 304);
+      assert.equal(await vaultAgain.text(), '');
       assert.deepEqual(seen, [bob, bob, bob, bob, bob]);
     } finally {
       s.close();
@@ -292,7 +378,7 @@ async function startService(name: string, multiplayer: boolean, extraEnv: Record
   });
   const td = path.join(dir, 'data');
   fs.mkdirSync(td);
-  fs.writeFileSync(path.join(td, 'tasks.json'), JSON.stringify([task('annt', 'ann'), task('bobt', 'bob'), task('oldt'), { ...task('incb', 'bob'), incognito: true }]));
+  fs.writeFileSync(path.join(td, 'tasks.json'), JSON.stringify([task('annt', 'ann'), task('bobt', 'bob'), task('oldt'), { ...task('incb', 'bob'), incognito: true }, { ...task('bobi', 'bob'), channel: 'inbox', listed: true }]));
   if (multiplayer) fs.writeFileSync(path.join(td, 'people.json'), JSON.stringify(PEOPLE));
   // No keep-awake (it would change this machine's sleep setting) and a fixed name.
   fs.writeFileSync(path.join(td, 'settings.json'), JSON.stringify({ name: 'Alex', keepAwake: false, onboardedAt: 1 }));
@@ -394,10 +480,17 @@ describe('service: multiplayer', () => {
     assert.deepEqual(list.json().map((t: { id: string }) => t.id).sort(), ['annt', 'bobt', 'incb', 'oldt']);
   });
 
+  test('an Inbox conversation is its owner\'s alone, also once it is listed', async () => {
+    assert.ok((await as('bob@example.com', 'GET', '/api/tasks')).json().some((t: { id: string }) => t.id === 'bobi'));
+    assert.ok(!(await as('ann@example.com', 'GET', '/api/tasks')).json().some((t: { id: string }) => t.id === 'bobi'));
+    assert.equal((await as('ann@example.com', 'GET', '/api/tasks/bobi')).status, 404);
+  });
+
   test('/api/me', async () => {
     // incognito: whether this server can run incognito tasks (the test wrapper has no box).
     const { people, caps: annCaps, ...ann } = (await as('ann@example.com', 'GET', '/api/me')).json();
-    assert.deepEqual(ann, { person: 'ann', name: 'Ann', admin: true, multiplayer: true, addsAccounts: true, incognito: false, workingChip: false, voice: true, language: 'en' });
+    // `tailscale`: a real Tailscale login over serve's socket gets the banner of the release before it goes (TAS-298).
+    assert.deepEqual(ann, { tailscale: true, person: 'ann', name: 'Ann', admin: true, multiplayer: true, addsAccounts: true, incognito: false, workingChip: false, voice: true, language: 'en', namesInAppLanguage: false });
     // What is set up here (caps.ts), per person: the admin flag is theirs.
     assert.equal(annCaps.multiplayer, true);
     assert.equal(annCaps.admin, true);
@@ -405,8 +498,26 @@ describe('service: multiplayer', () => {
     assert.deepEqual(people.map((p: Record<string, unknown>) => Object.keys(p).filter((k) => k !== 'color').sort()), [['admin', 'id', 'name'], ['admin', 'id', 'name']]);
     assert.deepEqual(people.map((p: { id: string }) => p.id).sort(), ['ann', 'bob']);
     const { people: _p, caps: bobCaps, ...bob } = (await as('BOB@example.com', 'GET', '/api/me')).json();
-    assert.deepEqual(bob, { person: 'bob', name: 'Bob', admin: false, multiplayer: true, addsAccounts: true, incognito: false, workingChip: false, voice: true, language: 'en' });
+    assert.deepEqual(bob, { tailscale: true, person: 'bob', name: 'Bob', admin: false, multiplayer: true, addsAccounts: true, incognito: false, workingChip: false, voice: true, language: 'en', namesInAppLanguage: false });
     assert.equal(bobCaps.admin, false);
+  });
+
+  test('to-dos, issues and Bots: an ETag, and 304 while unchanged (the phones read them with every list poll)', async () => {
+    for (const p of ['/api/todos', '/api/issues', '/api/bots']) {
+      const first = await as('ann@example.com', 'GET', p);
+      assert.equal(first.status, 200, p);
+      const etag = String(first.headers?.etag ?? '');
+      assert.ok(etag, p);
+      const again = await as('ann@example.com', 'GET', p, undefined, { 'if-none-match': etag });
+      assert.equal(again.status, 304, p);
+      assert.equal(again.body, '', p);
+    }
+    // A change gives a new body (and a new ETag) at once.
+    const before = await as('ann@example.com', 'GET', '/api/todos');
+    assert.equal((await as('ann@example.com', 'POST', '/api/todos', { text: 'Buy milk' })).status, 200);
+    const after = await as('ann@example.com', 'GET', '/api/todos', undefined, { 'if-none-match': String(before.headers?.etag) });
+    assert.equal(after.status, 200);
+    assert.ok(after.json().todos.some((t: { text: string }) => t.text === 'Buy milk'));
   });
 
   test('/api/people: names (and colors) of everyone, no logins or Linux users', async () => {
@@ -420,7 +531,7 @@ describe('service: multiplayer', () => {
     const tokenOf = (id: string) => fs.readFileSync(path.join(svc.td, 'mobile-tokens', id), 'utf8').trim();
     const ann = await as('ann@example.com', 'GET', '/api/mobile/pair');
     assert.equal(ann.status, 200);
-    assert.deepEqual(ann.json(), { url: `taskdesk://pair?host=100.64.0.79&port=5999&token=${tokenOf('ann')}`, host: '100.64.0.79', port: 5999 });
+    assert.deepEqual(ann.json(), { url: `taskdesk://pair?host=100.64.0.79&port=5999&token=${tokenOf('ann')}`, host: '100.64.0.79', port: 5999, mesh: false });
     assert.equal(new URL((await as('bob@example.com', 'GET', '/api/mobile/pair')).json().url).searchParams.get('token'), tokenOf('bob'));
     assert.equal((await as(null, 'GET', '/api/mobile/pair')).status, 403);
     assert.equal((await as('eve@example.com', 'GET', '/api/mobile/pair')).status, 403);
@@ -444,6 +555,9 @@ describe('service: multiplayer', () => {
     assert.equal(r.json().error, 'Only Bob can rename this task.');
     for (const a of ['archive', 'delete', 'remind', 'unschedule', 'model', 'place', 'restore']) assert.equal((await as('ann@example.com', 'POST', `/api/tasks/bobt/${a}`, {})).status, 403, a);
     assert.equal((await as('ann@example.com', 'POST', '/api/tasks/bobt/terminal', {})).status, 403);
+    // Dev servers (also reachable from the phone apps): only the task's owner lists, starts or stops them.
+    assert.equal((await as('ann@example.com', 'GET', '/api/tasks/bobt/devservers')).status, 403);
+    for (const a of ['start', 'restart', 'stop']) assert.equal((await as('ann@example.com', 'POST', `/api/tasks/bobt/devservers/web/${a}`, {})).status, 403, a);
     assert.equal((await as('bob@example.com', 'POST', '/api/tasks/bobt/rename', { title: 'Mine' })).status, 200);
     // Terminals run as the person through the run-as wrapper: the task's for its owner, a plain one in their home.
     assert.equal((await as('bob@example.com', 'POST', '/api/tasks/bobt/terminal', {})).status, 200);
@@ -663,6 +777,40 @@ describe('service: server mode refuses requests from this machine', () => {
       r.end();
     });
 
+  test('provider sharing: shared by default, admins can restrict, members can order and select only granted accounts', async (t) => {
+    const as = (login: string, method: string, url: string, body?: unknown) => req({ socketPath: svc.sock }, method, url, serve(REMOTE, { 'Tailscale-User-Login': login }), body);
+    t.after(() => fs.writeFileSync(path.join(svc.td, 'providers.json'), '[]'));
+    fs.writeFileSync(path.join(svc.td, 'providers.json'), JSON.stringify([{ id: 'vendor-test', kind: 'ollama', name: 'Local test', models: [] }]));
+    const endpoint = '/api/providers/vendor-test';
+    const action = (who: string, method: string, body: unknown) => as(who + '@example.com', 'POST', endpoint + '/' + method, body);
+    const list = async (who: string) => {
+      const r = await as(who + '@example.com', 'GET', '/api/providers');
+      assert.equal(r.status, 200, r.body);
+      return r.json().providers.find((p: { id: string }) => p.id === 'vendor-test').accountGrants as { id: string; source: string; owner: string; sharedWith: string[] }[];
+    };
+    const [company] = await list('ann');
+    const bobGrants = await list('bob');
+    const own = bobGrants.find((g) => g.source === 'bob')!;
+    assert.equal(company.source, 'ann');
+    assert.equal(company.owner, 'company');
+    assert.deepEqual(company.sharedWith, ['*']);
+    assert.equal(bobGrants.length, 2);
+    // Restricting ann's grant hides it from bob and blocks ordering/selection.
+    assert.equal((await action('bob', 'sharing', { accountId: company.id, sharedWith: [] })).status, 403);
+    assert.equal((await action('ann', 'sharing', { accountId: company.id, owner: 'ann', sharedWith: [] })).status, 200);
+    assert.equal((await action('bob', 'account-order', { order: [company.id] })).status, 400);
+    assert.equal((await action('bob', 'select-account', { pin: company.id })).json().account.id, own.id);
+    assert.equal((await action('ann', 'sharing', { accountId: company.id, owner: 'company', sharedWith: ['bob'] })).status, 200);
+    assert.equal((await list('bob')).length, 2);
+    assert.equal((await action('bob', 'account-order', { order: [company.id, own.id] })).status, 200);
+    const selected = (await action('bob', 'select-account', {})).json().account;
+    assert.equal(selected.id, company.id);
+    assert.deepEqual(Object.keys(selected).sort(), ['id','owner','sharedWith','source']);
+    assert.equal((await action('ann', 'sharing', { accountId: company.id, sharedWith: [] })).status, 200);
+    assert.equal((await action('bob', 'select-account', { pin: company.id })).json().account.id, own.id);
+    assert.equal((await list('bob')).length, 1);
+  });
+
   test('a request from another tailnet device acts as its login', async () => {
     const r = await req({ socketPath: svc.sock }, 'GET', '/api/me', serve(REMOTE));
     assert.equal(r.status, 200, r.body);
@@ -702,8 +850,10 @@ describe('service: server mode refuses requests from this machine', () => {
     const wrong = await req({ port: svc.port }, 'POST', '/mcp/bobt', { host: '127.0.0.1', 'x-taskdesk': '1', 'x-taskdesk-token': 'x'.repeat(43) }, ping);
     assert.equal(wrong.status, 403);
     assert.match(wrong.json().error, /task token/);
-    // Single-user: /mcp on 127.0.0.1 answers as before.
-    assert.notEqual((await req({ port: su.port }, 'POST', '/mcp/bobt', { host: '127.0.0.1', 'x-taskdesk': '1' }, ping)).status, 403);
+    // Both server configurations require a task token.
+    const missing = await req({ port: su.port }, 'POST', '/mcp/bobt', h, ping);
+    assert.equal(missing.status, 403);
+    assert.match(missing.json().error, /task token/);
   });
 
   test('/oauth/cb: a sign-in finished in the server browser still reaches the connectors route', async () => {
@@ -733,7 +883,7 @@ describe('service: single-user stays as before', () => {
   test('TCP works, /api/me says single-user, every action allowed', async () => {
     const h = { host: '127.0.0.1', 'x-taskdesk': '1' };
     const { caps, name, ...me } = (await req({ port: svc.port }, 'GET', '/api/me', h)).json();
-    assert.deepEqual(me, { person: null, multiplayer: false, addsAccounts: true, workingChip: false, voice: true, language: 'en' });
+    assert.deepEqual(me, { person: null, multiplayer: false, addsAccounts: true, workingChip: false, voice: true, language: 'en', namesInAppLanguage: false });
     assert.equal(typeof name, 'string', 'the sidebar names the single person too');
     assert.equal(caps.admin, true);
     assert.equal(caps.multiplayer, false);
@@ -746,6 +896,193 @@ describe('service: single-user stays as before', () => {
     await req({ port: svc.port }, 'POST', '/api/tasks/annt/reply', h, { text: 'Hi', mode: 'wait' });
     const ev = (await req({ port: svc.port }, 'GET', '/api/tasks/annt/events', h)).json().find((e: { text?: string }) => e.text === 'Hi');
     assert.equal(ev.person, undefined);
+  });
+});
+
+describe('service: Settings › Team changes people (role, remove)', () => {
+  let svc: Awaited<ReturnType<typeof startService>>;
+  let stateDir: string;
+  before(async () => {
+    stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-az-team-state-'));
+    serviceDirs.push(stateDir);
+    // The root side counts as set up: the status folder and <data>/people exist, so a removal leaves its request.
+    svc = await startService('team', true, { TASKDESK_PEOPLE_STATUS: path.join(stateDir, 'status.json') });
+    fs.mkdirSync(path.join(svc.td, 'people'), { recursive: true });
+  });
+  after(() => void svc?.child.kill('SIGKILL'));
+  const as = (login: string, method: string, p: string, body?: unknown) =>
+    req({ socketPath: svc.sock }, method, p, { 'x-forwarded-host': 'localhost', 'x-taskdesk': '1', 'Tailscale-User-Login': login }, body);
+  const onFile = () => (JSON.parse(fs.readFileSync(path.join(svc.td, 'people.json'), 'utf8')) as { people: { id: string; admin: boolean }[] }).people;
+
+  test('only an admin, never their own role, never the last admin', async () => {
+    assert.equal((await as('bob@example.com', 'POST', '/api/people-admin/ann', { admin: false })).status, 403, 'a member changes nobody');
+    assert.equal((await as('bob@example.com', 'DELETE', '/api/people-admin/ann')).status, 403);
+    assert.equal((await as('ann@example.com', 'POST', '/api/people-admin/ann', { admin: false })).status, 409, 'not your own role');
+    assert.equal((await as('ann@example.com', 'DELETE', '/api/people-admin/ann')).status, 409, 'not yourself');
+    assert.equal((await as('ann@example.com', 'POST', '/api/people-admin/bob', { admin: 'yes' })).status, 400);
+    assert.equal((await as('ann@example.com', 'POST', '/api/people-admin/nobody', { admin: true })).status, 404);
+    assert.deepEqual(onFile().map((p) => [p.id, p.admin]), [['ann', true], ['bob', false]], 'nothing changed');
+  });
+
+  test('a role change is written to people.json and counts at once', async () => {
+    const r = await as('ann@example.com', 'POST', '/api/people-admin/bob', { admin: true });
+    assert.equal(r.status, 200, r.body);
+    assert.deepEqual(r.json(), { id: 'bob', admin: true });
+    assert.deepEqual(onFile().map((p) => [p.id, p.admin]), [['ann', true], ['bob', true]]);
+    // Bob is an admin now: he sees the page and may make Ann a member (he stays the one admin).
+    assert.equal((await as('bob@example.com', 'GET', '/api/people-admin')).status, 200);
+    assert.equal((await as('bob@example.com', 'POST', '/api/people-admin/ann', { admin: false })).status, 200);
+    assert.equal((await as('ann@example.com', 'GET', '/api/people-admin')).status, 403, 'Ann is a member now');
+    assert.equal((await as('ann@example.com', 'POST', '/api/people-admin/bob', { admin: false })).status, 403);
+  });
+
+  test("a role change tells that person's open app at once (a `me` message), nobody else's", async () => {
+    const open = (login: string) =>
+      new Promise<{ got: { type?: string; person?: string }[]; ws: WebSocket }>((resolve, reject) => {
+        const ws = new WebSocket(`ws+unix://${svc.sock}:/ws`, { headers: { 'x-forwarded-host': 'localhost', 'Tailscale-User-Login': login } });
+        const got: { type?: string; person?: string }[] = [];
+        ws.on('message', (d) => got.push(...[JSON.parse(String(d))].flat()));
+        ws.on('open', () => resolve({ got, ws }));
+        ws.on('error', reject);
+      });
+    const ann = await open('ann@example.com');
+    const bob = await open('bob@example.com');
+    try {
+      // Bob made Ann an admin in the test before; now he makes her a member again.
+      assert.equal((await as('bob@example.com', 'POST', '/api/people-admin/ann', { admin: true })).status, 200);
+      await until("Ann's app hears of it", async () => ann.got.some((m) => m.type === 'me'));
+      assert.equal(bob.got.filter((m) => m.type === 'me').length, 0, "Bob's role did not change");
+      assert.equal((await as('ann@example.com', 'GET', '/api/me')).json().admin, true, 'what her app reads then');
+      assert.equal((await as('ann@example.com', 'POST', '/api/people-admin/bob', { admin: false })).status, 200);
+      await until("Bob's app hears of it", async () => bob.got.some((m) => m.type === 'me'));
+      assert.equal((await as('bob@example.com', 'GET', '/api/me')).json().admin, false, 'a member now: the Team page goes');
+      // Back as the tests after this one expect: Bob the one admin.
+      assert.equal((await as('ann@example.com', 'POST', '/api/people-admin/bob', { admin: true })).status, 200);
+      assert.equal((await as('bob@example.com', 'POST', '/api/people-admin/ann', { admin: false })).status, 200);
+    } finally {
+      ann.ws.close();
+      bob.ws.close();
+    }
+  });
+
+  test('remove: out of people.json at once, tasks kept, root gets the rest as a request', async () => {
+    const r = await as('bob@example.com', 'DELETE', '/api/people-admin/ann');
+    assert.equal(r.status, 200, r.body);
+    const out = r.json();
+    assert.equal(out.id, 'ann');
+    assert.match(out.rid, /^[0-9a-f]{16}$/);
+    assert.deepEqual(onFile().map((p) => p.id), ['bob']);
+    const request = JSON.parse(fs.readFileSync(path.join(svc.td, 'people', 'request.json'), 'utf8'));
+    assert.deepEqual(request, { kind: 'remove', rid: out.rid, id: 'ann', name: 'Ann' });
+    // Ann signs in as nobody now; her task stays (admins can still open it).
+    assert.notEqual((await as('ann@example.com', 'GET', '/api/me')).status, 200);
+    assert.equal((await as('bob@example.com', 'GET', '/api/tasks/annt')).status, 200);
+    // The one admin left is never removed (also not by himself).
+    assert.equal((await as('bob@example.com', 'DELETE', '/api/people-admin/bob')).status, 409);
+    assert.deepEqual(onFile().map((p) => p.id), ['bob']);
+  });
+});
+
+describe('service: Settings › Team adds a person in seconds, no restart, with invite links', () => {
+  let svc: Awaited<ReturnType<typeof startService>>;
+  let stateDir: string;
+  let nodes: string;
+  before(async () => {
+    stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-az-add-state-'));
+    serviceDirs.push(stateDir);
+    // A Headscale stand-in: no users yet, one key per call, the network's devices from a file the test writes.
+    nodes = path.join(stateDir, 'nodes.json');
+    fs.writeFileSync(nodes, '[]');
+    const hs = path.join(stateDir, 'headscale');
+    fs.writeFileSync(
+      hs,
+      `#!/bin/bash\ncase "$1 $2" in\n  "users list") echo '[]' ;;\n  "users create") echo '{"id":7,"name":"'"$3"'"}' ;;\n  "preauthkeys create") echo '{"key":"k-new","id":5}' ;;\n  "nodes list") cat '${nodes}' ;;\n  *) echo null ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    svc = await startService('add', true, {
+      TASKDESK_PEOPLE_STATUS: path.join(stateDir, 'status.json'),
+      TASKDESK_MESH_CONTROL: 'https://hs.example.com',
+      TASKDESK_MESH_NAME: 'srv',
+      TASKDESK_HEADSCALE_BIN: hs,
+    });
+    fs.mkdirSync(path.join(svc.td, 'people'), { recursive: true });
+  });
+  after(() => void svc?.child.kill('SIGKILL'));
+  const as = (login: string, method: string, p: string, body?: unknown) =>
+    req({ socketPath: svc.sock }, method, p, { 'x-forwarded-host': 'localhost', 'x-taskdesk': '1', 'Tailscale-User-Login': login }, body);
+  type Row = { id: string; name: string; admin: boolean; invited?: boolean; setup?: string; invite?: { code: string; expires: number } };
+  const rows = async () => ((await as('ann@example.com', 'GET', '/api/people-admin')).json() as { people: Row[] }).people;
+  const row = async (id: string) => (await rows()).find((p) => p.id === id);
+  // What root writes (scripts/server/people-request.sh).
+  const status = (s: Record<string, unknown>) => {
+    const tmp = path.join(stateDir, 'status.tmp');
+    fs.writeFileSync(tmp, JSON.stringify({ kind: 'add', at: Date.now(), ...s }));
+    fs.renameSync(tmp, path.join(stateDir, 'status.json'));
+  };
+  const ROOT_CODE = 'taskdesk://join?control=https%3A%2F%2Fhs.example.com&target=srv%3A80&key=k-root';
+  let rid = '';
+
+  test('only an admin adds, and the person shows at once with the step root is at', async () => {
+    assert.equal((await as('bob@example.com', 'POST', '/api/people-admin', { name: 'Cara' })).status, 403);
+    const r = await as('ann@example.com', 'POST', '/api/people-admin', { name: 'Cara' });
+    assert.equal(r.status, 200, r.body);
+    rid = r.json().rid;
+    assert.equal(r.json().id, 'cara');
+    const request = JSON.parse(fs.readFileSync(path.join(svc.td, 'people', 'request.json'), 'utf8'));
+    assert.equal(request.login, 'cara@taskdesk.invalid');
+    assert.deepEqual(await row('cara'), { id: 'cara', name: 'Cara', admin: false, login: '', invited: true, setup: 'account' });
+    // The same name again while Cara is set up: refused, never a second request.
+    fs.rmSync(path.join(svc.td, 'people', 'request.json'));
+    assert.equal((await as('ann@example.com', 'POST', '/api/people-admin', { name: 'Cara' })).status, 400);
+    status({ rid, state: 'running', step: 'gateway', id: 'cara', name: 'Cara' });
+    assert.equal((await row('cara'))?.setup, 'gateway');
+  });
+
+  test('root done: people.json is read again by itself (no restart), the row carries root\'s invite link', async () => {
+    assert.notEqual((await as('cara@taskdesk.invalid', 'GET', '/api/me')).status, 200, 'not a person yet');
+    const file = path.join(svc.td, 'people.json');
+    const all = JSON.parse(fs.readFileSync(file, 'utf8'));
+    all.people.push(person('cara', 'Cara', false));
+    fs.writeFileSync(file, JSON.stringify(all));
+    const pid = svc.child.pid;
+    status({ rid, state: 'done', id: 'cara', name: 'Cara', code: ROOT_CODE });
+    // The watch on root's status folder reads people.json: Cara signs in without anyone opening the Team page.
+    await until('Cara becomes a person of the server', async () => (await as('cara@taskdesk.invalid', 'GET', '/api/me')).status === 200);
+    assert.equal(svc.child.pid, pid);
+    assert.equal(svc.child.exitCode, null, 'the service did not restart');
+    const cara = await row('cara');
+    assert.equal(cara?.setup, undefined);
+    assert.equal(cara?.invited, true);
+    assert.equal(cara?.invite?.code, ROOT_CODE);
+    assert.ok(Math.abs(cara!.invite!.expires - (Date.now() + 30 * 60_000)) < 10_000, 'valid 30 minutes');
+  });
+
+  test('New invite link: an admin\'s own click, only for someone who has not joined', async () => {
+    assert.equal((await as('bob@example.com', 'POST', '/api/people-admin/cara/invite')).status, 403, 'a member makes none');
+    assert.equal((await as('ann@example.com', 'POST', '/api/people-admin/nobody/invite')).status, 404);
+    assert.equal((await as('ann@example.com', 'POST', '/api/people-admin/bob/invite')).status, 409, 'Bob joined long ago');
+    assert.equal((await as('ann@example.com', 'GET', '/api/people-admin/cara/invite')).status, 404, 'GET is no route');
+    const r = await as('ann@example.com', 'POST', '/api/people-admin/cara/invite');
+    assert.equal(r.status, 200, r.body);
+    assert.match(r.json().code, /^taskdesk:\/\/join\?control=https%3A%2F%2Fhs\.example\.com&target=srv%3A80&key=k-new$/);
+    assert.equal((await row('cara'))?.invite?.code, r.json().code);
+  });
+
+  test('a device of theirs on the network: joined, no more invite links', async () => {
+    fs.writeFileSync(nodes, JSON.stringify([{ id: 3, name: 'caras-laptop', user: { name: 'cara@taskdesk.invalid' } }]));
+    const cara = await row('cara');
+    assert.equal(cara?.invited, undefined);
+    assert.equal(cara?.invite, undefined);
+    assert.equal((await as('ann@example.com', 'POST', '/api/people-admin/cara/invite')).status, 409);
+  });
+
+  test('a failed add takes the row away again', async () => {
+    const r = await as('ann@example.com', 'POST', '/api/people-admin', { name: 'Dan' });
+    assert.equal(r.status, 200, r.body);
+    fs.rmSync(path.join(svc.td, 'people', 'request.json'));
+    assert.equal((await row('dan'))?.setup, 'account');
+    status({ rid: r.json().rid, state: 'failed', id: 'dan', name: 'Dan', message: 'add-person.sh failed' });
+    assert.equal(await row('dan'), undefined);
   });
 });
 

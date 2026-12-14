@@ -8,9 +8,13 @@
 // (tool calls without a result get one that says so). Near the model's context window the older part is summarized
 // (compaction). Pure of Taskdesk's state: the runner (runLoopTurn in runner.ts) maps the callbacks to chat rows, usage
 // rows and the task. Design: docs/maintainers/agent-loop.md. Tests: agentloop.test.ts.
+import { isUtf8 } from 'node:buffer';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+
+/** Lines in a text; a final newline ends the last line and starts none ("a\nb\n" is 2, as git and `wc -l` count). */
+export const lineCount = (t: unknown) => (typeof t === 'string' && t ? t.replace(/\n$/, '').split('\n').length : 0);
 
 export type ToolCall = { id: string; type: 'function'; function: { name: string; arguments: string } };
 export type Msg =
@@ -134,6 +138,13 @@ type Chunk = { id?: string; model?: string; choices?: { delta?: Delta; message?:
 
 type Answer = { content: string; toolCalls: ToolCall[]; usage: LoopUsage | null; finish: string | null; reasoningDetails: unknown[] };
 
+/** For the request body: a string cut through an emoji (a long command output or file line cut to size) ends in half
+ *  of a surrogate pair, which JSON.stringify writes as a lone `\ud83c`. That is not valid JSON for every API (the
+ *  Anthropic API refuses the request: "no low surrogate in string"), and the saved session would send it every turn.
+ *  The half becomes U+FFFD. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+const wellFormed = (_key: string, v: unknown) => (typeof v === 'string' ? v.replace(LONE_SURROGATE, '\uFFFD') : v);
+
 /** One streamed chat completion. Network errors and 5xx are tried again (3 times); other errors throw. */
 export async function complete(o: Pick<LoopOptions, 'baseUrl' | 'apiKey' | 'headers' | 'model' | 'signal' | 'maxTokens' | 'fetch' | 'extraBody'>, messages: Msg[], tools: { type: 'function'; function: { name: string; description: string; parameters: Record<string, unknown> } }[]): Promise<Answer> {
   const f = o.fetch ?? fetch;
@@ -145,7 +156,7 @@ export async function complete(o: Pick<LoopOptions, 'baseUrl' | 'apiKey' | 'head
     stream_options: { include_usage: true },
     ...(o.maxTokens ? { max_tokens: o.maxTokens } : {}),
     ...(o.extraBody ?? {}),
-  });
+  }, wellFormed);
   for (let attempt = 0; ; attempt++) {
     let res: Response;
     try {
@@ -288,6 +299,28 @@ const BUILTINS: { name: string; description: string; parameters: Record<string, 
     description: 'Search file contents with a regular expression (ripgrep when installed, else grep -rnE). Returns file:line:text.',
     parameters: { type: 'object', properties: { pattern: { type: 'string' }, path: { type: 'string' }, glob: { type: 'string', description: 'Only files matching this glob' }, ignore_case: { type: 'boolean' } }, required: ['pattern'] },
   },
+  {
+    name: 'TodoWrite',
+    description: 'Update the task step list shown next to the chat. Always send the full ordered list of steps.',
+    parameters: {
+      type: 'object',
+      properties: {
+        todos: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              content: { type: 'string' },
+              status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] },
+              activeForm: { type: 'string' },
+            },
+            required: ['content', 'status'],
+          },
+        },
+      },
+      required: ['todos'],
+    },
+  },
 ];
 
 const cut = (s: string, max = OUT_MAX) => (s.length <= max ? s : `${s.slice(0, max / 2)}\n… [${s.length - max} characters cut] …\n${s.slice(-max / 2)}`);
@@ -302,17 +335,18 @@ const DRAIN_MS = 200;
  * a child started in the background keeps running and is not waited for. At the timeout or the abort the whole process
  * group ends (background children too, since the command did not finish).
  */
-export function runCommand(cmd: string, args: string[], o: { cwd: string; env?: Record<string, string>; timeoutMs: number; signal?: AbortSignal; shell?: boolean }): Promise<{ out: string; code: number | null; timedOut: boolean }> {
+export function runCommand(cmd: string, args: string[], o: { cwd: string; env?: Record<string, string>; timeoutMs: number; signal?: AbortSignal; shell?: boolean }): Promise<{ out: string; code: number | null; timedOut: boolean; signal?: NodeJS.Signals }> {
+  if (o.signal?.aborted) return Promise.resolve({ out: '', code: null, timedOut: false });
   return new Promise((resolve) => {
     let out = '';
     let timedOut = false;
     const child = spawn(cmd, args, { cwd: o.cwd, env: o.env ?? (process.env as Record<string, string>), detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    const add = (d: Buffer) => {
-      out += d.toString('utf8');
+    const add = (d: string) => {
+      out += d;
       if (out.length > OUT_MAX * 4) out = `${out.slice(0, OUT_MAX)}${out.slice(-OUT_MAX * 2)}`;
     };
-    child.stdout.on('data', add);
-    child.stderr.on('data', add);
+    child.stdout.setEncoding('utf8').on('data', add);
+    child.stderr.setEncoding('utf8').on('data', add);
     const kill = () => {
       try {
         if (child.pid) process.kill(-child.pid, 'SIGKILL');
@@ -325,12 +359,12 @@ export function runCommand(cmd: string, args: string[], o: { cwd: string; env?: 
     let drain: NodeJS.Timeout | null = null;
     child.on('error', (e) => ((out += String(e.message)), finish(127)));
     // 'close' comes when the pipes close too (no background child holds them); else 'exit' plus the drain.
-    child.on('close', (code) => finish(code));
-    child.on('exit', (code) => {
-      drain = setTimeout(() => finish(code), DRAIN_MS);
+    child.on('close', (code, signal) => finish(code, signal));
+    child.on('exit', (code, signal) => {
+      drain = setTimeout(() => finish(code, signal), DRAIN_MS);
     });
     let done = false;
-    function finish(code: number | null) {
+    function finish(code: number | null, signal?: NodeJS.Signals | null) {
       if (done) return;
       done = true;
       clearTimeout(timer);
@@ -344,7 +378,7 @@ export function runCommand(cmd: string, args: string[], o: { cwd: string; env?: 
         (p as unknown as { unref?: () => void }).unref?.();
       }
       child.unref();
-      resolve({ out, code, timedOut });
+      resolve({ out, code, timedOut, ...(signal ? { signal } : {}) });
     }
   });
 }
@@ -358,18 +392,24 @@ export async function runBuiltin(name: string, a: Record<string, unknown>, o: { 
     return path.resolve(o.cwd, s.replace(/^~(?=\/|$)/, process.env.HOME ?? '~'));
   };
   switch (name) {
+    case 'TodoWrite': {
+      const list = Array.isArray(a.todos) ? a.todos : [];
+      return { text: `Updated step list (${list.length} steps).` };
+    }
     case 'Bash': {
       const command = str(a.command);
       if (!command.trim()) return { text: 'command is missing.', isError: true };
       const timeoutMs = Math.min(Math.max(Number(a.timeout) || 120_000, 1000), 600_000);
       const r = await runCommand('bash', ['-c', command], { cwd: o.cwd, env: o.env, timeoutMs, signal: o.signal });
-      const tail = r.timedOut ? `\n[timed out after ${timeoutMs} ms]` : r.code ? `\n[exit code ${r.code}]` : '';
-      return { text: cut(r.out.trimEnd()) + tail || '(no output)', isError: r.timedOut || (r.code ?? 0) !== 0 };
+      const tail = r.timedOut ? `\n[timed out after ${timeoutMs} ms]` : r.code === null ? `\n[${r.signal ?? 'cancelled'}]` : r.code ? `\n[exit code ${r.code}]` : '';
+      return { text: cut(r.out.trimEnd()) + tail || '(no output)', isError: r.timedOut || r.code !== 0 };
     }
     case 'Read': {
       const file = abs(a.file_path);
       const text = fs.readFileSync(file, 'utf8');
-      const lines = text.split('\n');
+      // The newline that ends the last line starts no line of its own (cat -n, Claude Code's Read). A CRLF line end
+      // shows as a plain one: the model writes \n, and Edit matches that in a CRLF file.
+      const lines = text.replace(/\r?\n$/, '').split(/\r?\n/);
       const from = Math.max(1, Number(a.offset) || 1);
       const n = Math.max(1, Number(a.limit) || 2000);
       const shown = lines.slice(from - 1, from - 1 + n).map((l, i) => `${String(from + i).padStart(6)}\t${l.length > 2000 ? `${l.slice(0, 2000)}…` : l}`);
@@ -380,24 +420,34 @@ export async function runBuiltin(name: string, a: Record<string, unknown>, o: { 
       const file = abs(a.file_path);
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, str(a.content));
-      return { text: `Wrote ${file} (${str(a.content).split('\n').length} lines).` };
+      return { text: `Wrote ${file} (${lineCount(a.content)} lines).` };
     }
     case 'Edit': {
       const file = abs(a.file_path);
-      const old = str(a.old_string);
-      const text = fs.readFileSync(file, 'utf8');
+      const bytes = fs.readFileSync(file);
+      if (!isUtf8(bytes)) return { text: 'Edit requires valid UTF-8. The file was left unchanged.', isError: true };
+      const raw = bytes.toString('utf8');
+      // A file whose every line ends in CRLF is matched and edited with LF line ends and written back with CRLF, so a
+      // multi-line old_string (which the model writes with \n) is found and new lines get the file's own line end.
+      const crlf = raw.includes('\r\n') && !/(^|[^\r])\n/.test(raw);
+      const lf = (s: string) => (crlf ? s.replace(/\r\n/g, '\n') : s);
+      const text = lf(raw);
+      const old = lf(str(a.old_string));
+      const neu = lf(str(a.new_string));
       if (!old) return { text: 'old_string is empty.', isError: true };
       const count = text.split(old).length - 1;
       if (!count) return { text: `old_string not found in ${file}. Read the file and copy the text exactly.`, isError: true };
       if (count > 1 && !a.replace_all) return { text: `old_string is found ${count} times in ${file}: give more context, or set replace_all.`, isError: true };
-      fs.writeFileSync(file, a.replace_all ? text.split(old).join(str(a.new_string)) : text.replace(old, () => str(a.new_string)));
+      const out = a.replace_all ? text.split(old).join(neu) : text.replace(old, () => neu);
+      fs.writeFileSync(file, crlf ? out.replace(/\n/g, '\r\n') : out);
       return { text: `Edited ${file} (${a.replace_all ? count : 1} replacement${a.replace_all && count > 1 ? 's' : ''}).` };
     }
     case 'Glob': {
       const base = a.path ? abs(a.path) : o.cwd;
+      // An absolute pattern comes back as absolute paths: resolve, not join, keeps them as they are.
       const found = fs.globSync(str(a.pattern), { cwd: base, exclude: (p: string) => /(^|\/)(node_modules|\.git)(\/|$)/.test(p) }) as string[];
       const list = found.filter((f) => !/(^|\/)(node_modules|\.git)\//.test(f)).slice(0, 500);
-      return { text: list.length ? list.map((f) => path.join(base, f)).join('\n') + (found.length > 500 ? `\n[${found.length - 500} more]` : '') : 'No files found.' };
+      return { text: list.length ? list.map((f) => path.resolve(base, f)).join('\n') + (found.length > 500 ? `\n[${found.length - 500} more]` : '') : 'No files found.' };
     }
     case 'Grep': {
       const where = a.path ? abs(a.path) : o.cwd;
@@ -406,8 +456,9 @@ export async function runBuiltin(name: string, a: Record<string, unknown>, o: { 
         ? ['-n', '--no-heading', '--max-columns', '400', ...(a.ignore_case ? ['-i'] : []), ...(a.glob ? ['--glob', str(a.glob)] : []), '-e', str(a.pattern), where]
         : ['-rnE', '--exclude-dir=node_modules', '--exclude-dir=.git', ...(a.ignore_case ? ['-i'] : []), ...(a.glob ? [`--include=${str(a.glob)}`] : []), '-e', str(a.pattern), where];
       const r = await runCommand(hasRg ? 'rg' : 'grep', args, { cwd: o.cwd, timeoutMs: 60_000, signal: o.signal });
+      if (r.timedOut || r.code === null) return { text: cut(r.out.trimEnd()) + `\n[${r.timedOut ? 'timed out' : r.signal ?? 'cancelled'}]`, isError: true };
       if (r.code === 1 && !r.out.trim()) return { text: 'No matches.' };
-      return { text: cut(r.out.trimEnd()) || 'No matches.', isError: (r.code ?? 0) > 1 };
+      return { text: cut(r.out.trimEnd()) || 'No matches.', isError: r.code > 1 };
     }
   }
   return { text: `Unknown tool ${name}.`, isError: true };
@@ -436,7 +487,7 @@ function asText(messages: Msg[], max: number): string {
  * Replaces the older part of the session with a summary. The current turn (from its last person message on) stays,
  * unless it alone is the bulk: then everything is summarized and the agent is told to go on. Returns the sizes.
  */
-export async function compactSession(o: LoopOptions, s: Session): Promise<{ before: number; after: number; summary: string } | null> {
+export async function compactSession(o: LoopOptions, s: Session, instructions = ''): Promise<{ before: number; after: number; summary: string } | null> {
   if (s.messages.length < 2) return null;
   // The sizes the chat shows: the whole context, the system prompt (and tools, roughly) included.
   const fixed = Math.ceil(o.system.length / 4) + 2000;
@@ -451,9 +502,10 @@ export async function compactSession(o: LoopOptions, s: Session): Promise<{ befo
   const head = keepTail ? s.messages.slice(0, last) : s.messages;
   const tail = keepTail ? s.messages.slice(last) : [];
   const text = asText(head, Math.floor(window * 0.5 * 4));
+  const focus = instructions.trim() ? `Focus on: ${instructions.trim()}\n\n` : '';
   const ans = await complete({ ...o, maxTokens: 4000 }, [
     { role: 'system', content: SUMMARY_SYSTEM },
-    { role: 'user', content: `The conversation so far:\n\n${text}\n\nWrite the summary now.` },
+    { role: 'user', content: `The conversation so far:\n\n${text}\n\n${focus}Write the summary now.` },
   ], []);
   if (ans.usage) o.onUsage?.(uniqueUsage(ans.usage, `${s.id}:compact:${Date.now().toString(36)}`));
   const summary = ans.content.trim();
@@ -493,8 +545,9 @@ export async function runLoop(o: LoopOptions, message: string, sessionId: string
   const window = o.contextWindow ?? DEFAULT_WINDOW;
   const limit = Math.floor(window * (o.compactAt ?? 0.75));
   const save = () => saveSession(o.sessionFile, s);
-  if (message.trim() === '/compact') {
-    await compactSession(o, s);
+  const compactMatch = message.trim().match(/^\/compact(?:\s+([\s\S]*))?$/);
+  if (compactMatch) {
+    await compactSession(o, s, compactMatch[1] ?? '');
     save();
     return { lastText: '', steps: 0, stopped: 'end', sessionId: s.id };
   }
@@ -531,21 +584,23 @@ export async function runLoop(o: LoopOptions, message: string, sessionId: string
       used = ans.usage.prompt + ans.usage.completion;
       o.onContext?.(used, window);
     } else used = estimate(s.messages) + fixed + Math.ceil(ans.content.length / 4);
-    const wasCut = ans.finish === 'length' && !ans.toolCalls.length;
+    const wasCut = ans.finish === 'length';
+    // A truncated completion is incomplete even if its tool arguments parse. Drop its calls from the session too.
+    const toolCalls = wasCut ? [] : ans.toolCalls;
     const text = ans.content.trim() + (wasCut ? CUT_NOTE : '');
     // OpenRouter's reasoning_details (thought signatures) go back with the message; plain reasoning text does not
     // (servers that do not know the field may refuse it).
     const reasoning = ans.reasoningDetails.length ? { reasoning_details: ans.reasoningDetails } : {};
     // An empty answer without tool calls is not kept: APIs refuse an assistant message without content.
-    if (ans.toolCalls.length) s.messages.push({ role: 'assistant', content: ans.content || null, tool_calls: ans.toolCalls, ...reasoning });
+    if (toolCalls.length) s.messages.push({ role: 'assistant', content: ans.content || null, tool_calls: toolCalls, ...reasoning });
     else if (ans.content) s.messages.push({ role: 'assistant', content: ans.content, ...reasoning });
     save();
     if (text) {
       lastText = text;
       o.onText?.(text);
     }
-    if (!ans.toolCalls.length) return { lastText, steps: step + 1, stopped: 'end', sessionId: s.id };
-    for (const c of ans.toolCalls) {
+    if (!toolCalls.length) return { lastText, steps: step + 1, stopped: 'end', sessionId: s.id };
+    for (const c of toolCalls) {
       let args: Record<string, unknown> = {};
       let result: ToolResult;
       const name = c.function.name;

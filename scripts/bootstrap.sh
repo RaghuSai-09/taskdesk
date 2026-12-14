@@ -5,10 +5,11 @@
 #
 # or as the machine's cloud-init user data (deploy/cloud-init.yaml), so nobody has to be at the terminal. No account
 # anywhere is needed: the server runs its own private network, the Taskdesk network (docs/mesh.md), and you open it
-# with the desktop app or the phone app and a one-time join code.
+# with the desktop app and a one-time invite link (a computer's; a phone gets its own code there: Settings › Taskdesk
+# network › Add a phone).
 #
 # What it does (safe to run again; a second run updates):
-#  1. git, curl and jq; clones taskdeskdev/taskdesk to /opt/taskdesk-deploy (TASKDESK_DEPLOY_DIR), on the newest
+#  1. git, curl and jq; clones taskdeskdev/taskdesk (a partial clone) to /opt/taskdesk-deploy (TASKDESK_DEPLOY_DIR), on the newest
 #     release vX.Y.Z (channel stable), the newest beta (TASKDESK_UPDATE_CHANNEL=beta) or the newest trunk commit (=edge).
 #  2. The network: the Taskdesk network by default. Tailscale instead with TS_AUTHKEY set or TASKDESK_NETWORK=tailscale
 #     (joins your tailnet first, with the key or a sign-in link when you run it in a terminal).
@@ -16,7 +17,7 @@
 #     first) and WITH_HARDEN=1 (automatic updates; a firewall with nothing open but SSH and the network's ports; SSH
 #     with keys only where that cannot lock you out).
 #  4. The Taskdesk network: scripts/server/mesh-first.sh (Headscale on 443/tcp and 3478/udp of <ip>.sslip.io, you as
-#     the first person, a join code + QR code at the end and at every SSH login until your first device joined; a new
+#     the first person, an invite link + QR code at the end and at every SSH login until your first device joined; a new
 #     code any time: sudo taskdesk-join). Tailscale: scripts/server/tailnet.sh (the web UI on
 #     https://<name>.<tailnet>.ts.net/, tailnet only, and the tailnet's owner as the first person).
 #
@@ -27,7 +28,7 @@
 # only for a tagged machine), TASKDESK_UPDATE_CHANNEL (stable | beta | edge), TASKDESK_REPO (another clone URL), TASKDESK_REF
 # (a branch, tag or commit to install instead), WITH_HARDEN=0, TASKDESK_IMAGE_BUILD=1 (build a machine image: install
 # everything, set up no network; the first SSH login finishes it), TASKDESK_CLAIM=tdc1_… (a setup without SSH, docs/
-# deploy.md: the install reports its steps, sealed with this token, to the setup relay, and the join code appears on the
+# deploy.md: the install reports its steps, sealed with this token, to the setup relay, and the invite link appears on the
 # page the token was made with, the desktop app or https://taskdesk.dev/setup; kept root-only in /etc/taskdesk/claim,
 # never logged; TASKDESK_SETUP_RELAY=off turns the reports off). Everything is logged to /var/log/taskdesk-bootstrap.log.
 set -euo pipefail
@@ -51,7 +52,7 @@ echo "=== Taskdesk bootstrap $(date -u +%FT%TZ)"
 
 # A setup without SSH (docs/deploy.md, "Without SSH"): the setup token from the user data. Kept root-only, never
 # printed, and out of the environment of everything below (the reporter reads the file). A token whose setup already
-# ended here (claim-used, written by taskdesk-claim) is refused: a used claim never yields another join code.
+# ended here (claim-used, written by taskdesk-claim) is refused: a used claim never yields another invite link.
 CLAIM=/etc/taskdesk/claim
 if [ -n "${TASKDESK_CLAIM:-}" ]; then
   if printf '%s' "$TASKDESK_CLAIM" | grep -Eqx 'tdc1_[A-Za-z0-9_-]{22}_[A-Za-z0-9_-]{43}'; then
@@ -66,7 +67,10 @@ if [ -n "${TASKDESK_CLAIM:-}" ]; then
       fi
       (umask 077 && printf '%s\n' "$TASKDESK_CLAIM" >"$CLAIM")
       # Another relay or none (TASKDESK_SETUP_RELAY=off|https://…) for the claim timer too (taskdesk-claim.service).
-      rm -f /etc/taskdesk/claim.env
+      # Always a file, empty for the default relay: lib.sh up to v0.3.2 (the stable release then) ran a sed on it under
+      # `set -e`, so a missing claim.env ended mesh-first.sh silently at its first step and the setup page hung after
+      # "Install". Every reader takes an empty file as "the default relay".
+      (umask 077 && : >/etc/taskdesk/claim.env)
       case "${TASKDESK_SETUP_RELAY:-}" in
         '') ;;
         off | https://*) if printf '%s' "$TASKDESK_SETUP_RELAY" | grep -Eqx 'off|https://[A-Za-z0-9.:/_~%-]+'; then
@@ -100,35 +104,74 @@ trap on_exit EXIT
 say "1/4 Taskdesk's code"
 # apt may be busy right after boot (unattended-upgrades): wait for its lock instead of failing.
 apt_get() { apt-get -o DPkg::Lock::Timeout=900 "$@"; }
+node22() { command -v node >/dev/null && node -e 'process.exit(+process.versions.node.split(".")[0] >= 22 ? 0 : 1)' 2>/dev/null; }
+# The setup report needs Node from the start (install-server.sh would install the same Node 22 later). Its apt source
+# (NodeSource; the key as an .asc file, so no gpg is needed) goes in before the one `apt-get update` below, and nodejs
+# comes with git in the same install. Only for the report, so it never fails or holds up the install: every step is
+# time-boxed, and a failed one leaves Node to install-server.sh.
+NODE_SRC=/etc/apt/sources.list.d/nodesource.list
+node_source() {
+  install -d -m 0755 /etc/apt/keyrings || return 1
+  timeout 60 curl -fsSL -o /etc/apt/keyrings/nodesource.asc.new https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+    && mv -f /etc/apt/keyrings/nodesource.asc.new /etc/apt/keyrings/nodesource.asc \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.asc] https://deb.nodesource.com/node_22.x nodistro main" >"$NODE_SRC"
+}
+NODE_EARLY=0
+if [ -s "$CLAIM" ] && ! node22 && command -v curl >/dev/null && node_source; then NODE_EARLY=1; fi
 for i in 1 2 3 4 5; do
   if apt_get update -qq; then break; fi
+  # NodeSource out of reach must not hold up the install: without it at once (install-server.sh tries again).
+  if [ "$NODE_EARLY" = 1 ]; then rm -f "$NODE_SRC"; NODE_EARLY=0; echo "apt update failed: going on without Node for the setup report"; continue; fi
   echo "apt update failed, retry $i"; sleep 20
 done
-apt_get install -y -qq git curl ca-certificates jq >/dev/null
-# The setup report needs Node from the start (install-server.sh would install the same Node 22 later). Only for the
-# report, so it never fails or holds up the install: its own shell without -e/pipefail, every step time-boxed.
-node_for_report() {
-  set +e +o pipefail
-  timeout 300 apt-get -o DPkg::Lock::Timeout=120 install -y -qq gnupg >/dev/null 2>&1 || return 1
-  install -d -m 0755 /etc/apt/keyrings || return 1
-  timeout 60 curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | timeout 30 gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg || return 1
-  echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" >/etc/apt/sources.list.d/nodesource.list || return 1
-  timeout 300 apt-get -o DPkg::Lock::Timeout=120 update -qq >/dev/null 2>&1 || return 1
-  timeout 600 apt-get -o DPkg::Lock::Timeout=120 install -y -qq nodejs >/dev/null 2>&1 || return 1
-}
-if [ -s "$CLAIM" ] && ! { command -v node >/dev/null && node -e 'process.exit(+process.versions.node.split(".")[0] >= 22 ? 0 : 1)'; } 2>/dev/null; then
-  ( node_for_report ) || echo "  Node for the setup report: not installed now (install-server.sh does it; the report starts then)"
+BASE_PKGS=(git curl ca-certificates jq)
+if [ "$NODE_EARLY" = 1 ] && timeout 900 apt-get -o DPkg::Lock::Timeout=600 install -y -qq "${BASE_PKGS[@]}" nodejs >/dev/null; then
+  :
+else
+  apt_get install -y -qq "${BASE_PKGS[@]}" >/dev/null
+  # Node for the report when it could not come with the install above (curl was missing, or NodeSource failed): its
+  # own shell without -e/pipefail, every step time-boxed.
+  node_for_report() {
+    set +e +o pipefail
+    node_source || return 1
+    timeout 300 apt-get -o DPkg::Lock::Timeout=120 update -qq >/dev/null 2>&1 || return 1
+    timeout 600 apt-get -o DPkg::Lock::Timeout=120 install -y -qq nodejs >/dev/null 2>&1 || return 1
+  }
+  if [ -s "$CLAIM" ] && ! node22; then
+    ( node_for_report ) || echo "  Node for the setup report: not installed now (install-server.sh does it; the report starts then)"
+  fi
 fi
 g() { git -c safe.directory="$DIR" -C "$DIR" "$@"; }
+# One install or update of the deploy checkout at a time (update-server.sh takes the same lock): a second run waits
+# here, before it fetches or checks anything out, so it never moves the checkout under a running install (#2955).
+# Children get the lock's fd closed (8>&-), so nothing they leave running keeps it.
+exec 8>/run/lock/taskdesk-deploy.lock
+if ! flock -n 8; then
+  echo "  another Taskdesk install or update runs: waiting for it"
+  flock 8
+fi
 if [ -d "$DIR/.git" ]; then
   g fetch --quiet --tags origin
 else
-  git clone --quiet "$REPO" "$DIR"
+  # Without the files of old commits (--filter=blob:none, a partial clone): about half the download. Every commit,
+  # tree and tag still comes (the channels, merge-base and `cat-file -e <commit>:<path>` work as before); a file of
+  # an old commit that a later git command needs is fetched from origin then, by itself.
+  git clone --quiet --filter=blob:none "$REPO" "$DIR"
 fi
 TRUNK="$(g symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')" || true
 TRUNK="${TRUNK:-master}"
-# shellcheck source=scripts/update-channel.sh disable=SC1091
-. "$DIR/scripts/update-channel.sh"
+# The channel's release is picked by the freshly fetched trunk's update-channel.sh, not the copy of the checkout from
+# an earlier install: an older copy does not know newer kinds of release tags (hotfix tags on release/X.Y) (#2955).
+CH_HELPER="$(mktemp)"
+if g show "origin/$TRUNK:scripts/update-channel.sh" >"$CH_HELPER" 2>/dev/null && [ -s "$CH_HELPER" ]; then
+  # shellcheck disable=SC1090
+  . "$CH_HELPER"
+else
+  # shellcheck source=scripts/update-channel.sh disable=SC1091
+  . "$DIR/scripts/update-channel.sh"
+fi
+rm -f "$CH_HELPER"
+declare -F td_install_target >/dev/null || die "scripts/update-channel.sh of $REPO is too old for this installer"
 EXISTING=0
 [ -f /etc/taskdesk/deployed-commit ] && EXISTING=1
 
@@ -152,17 +195,19 @@ FINISH=scripts/server/tailnet.sh
 
 CHANNEL="$(td_update_channel /etc/taskdesk/update-channel "$EXISTING" "$DIR")"
 if [ -n "${TASKDESK_REF:-}" ]; then
-  TARGET="$(g rev-parse "origin/$TASKDESK_REF" 2>/dev/null || g rev-parse "$TASKDESK_REF^{commit}")"
+  # --verify: a plain rev-parse of a missing name prints the name itself, which then broke the checkout (a commit).
+  TARGET="$(g rev-parse -q --verify "origin/$TASKDESK_REF^{commit}" || g rev-parse -q --verify "$TASKDESK_REF^{commit}")" \
+    || die "TASKDESK_REF $TASKDESK_REF is no branch, tag or commit of $REPO"
   WHAT="$TASKDESK_REF"
   export DEPLOY_BRANCH=1
 else
   HEAD_NOW=""
   [ "$EXISTING" = 1 ] && HEAD_NOW="$(cat /etc/taskdesk/deployed-commit)"
-  if OUT="$(td_update_target g "$CHANNEL" "$HEAD_NOW" "$(g rev-parse "origin/$TRUNK")")"; then
-    TARGET="${OUT%% *}" WHAT="${OUT#* }"
-  else
-    TARGET="$(g rev-parse "origin/$TRUNK")" WHAT="$TRUNK (no release yet)"
-  fi
+  # The trunk only when the channel has no release at all; any other failure stops here, nothing checked out.
+  OUT="$(td_install_target g "$CHANNEL" "$HEAD_NOW" "$(g rev-parse "origin/$TRUNK")")" \
+    || die "Channel $CHANNEL: its newest release could not be picked (see above). Not installing unreleased code; $DIR is unchanged."
+  TARGET="${OUT%% *}" WHAT="${OUT#* }"
+  [ "$WHAT" = "trunk (no release yet)" ] && WHAT="$TRUNK (no release yet)"
   # A release older than this one-step setup (or than its Taskdesk network path) lacks that script: take the trunk.
   if ! g cat-file -e "$TARGET:$FINISH" 2>/dev/null; then
     TARGET="$(g rev-parse "origin/$TRUNK")" WHAT="$TRUNK (the newest release predates $FINISH)"
@@ -173,12 +218,12 @@ else
     REPORTER="$(mktemp --suffix=.mjs /run/taskdesk-setup-report.XXXXXX)" || REPORTER=""
     if [ -n "$REPORTER" ] && g show "origin/$TRUNK:scripts/server/setup-report.mjs" >"$REPORTER" 2>/dev/null; then
       report init
-      report noreport "This release ($WHAT) cannot report its setup. The install goes on: in 10 to 15 minutes open the server over SSH (ssh root@<its IP>) and make a join code with: sudo taskdesk-join"
+      report noreport "This release ($WHAT) cannot report its setup. The install goes on: in 10 to 15 minutes open the server over SSH (ssh root@<its IP>) and make an invite link with: sudo taskdesk-join"
     fi
     [ -z "$REPORTER" ] || rm -f "$REPORTER"
     rm -f "$CLAIM" /etc/taskdesk/claim-created /etc/taskdesk/claim.env
     REPORTER=""
-    echo "  setup token: this release cannot report its setup; join over SSH after the install"
+    echo "  setup token: this release cannot report its setup; make the invite link over SSH after the install"
   fi
   export TASKDESK_DEPLOY_TRUNK=1
 fi
@@ -186,7 +231,7 @@ g checkout --quiet --detach "$TARGET"
 echo "  $(g rev-parse --short HEAD) ($WHAT, channel $CHANNEL) in $DIR"
 # From here on the checkout's own copy of this script and its helpers run.
 
-# A setup without SSH works on the Taskdesk network (the join code is its own); not for a machine image (one token,
+# A setup without SSH works on the Taskdesk network (the invite link is its own); not for a machine image (one token,
 # many machines) or Tailscale (you open the server on your tailnet).
 if [ -s "$CLAIM" ]; then
   if [ "${TASKDESK_IMAGE_BUILD:-0}" = 1 ] || [ "$NETWORK" != mesh ]; then
@@ -203,7 +248,7 @@ fi
 TS_UP=0
 if [ "$NETWORK" = mesh ]; then
   say "2/4 The Taskdesk network (no Tailscale account needed)"
-  echo "  set up after the install: Headscale on 443/tcp and 3478/udp of this server; your devices join with a code"
+  echo "  set up after the install: Headscale on 443/tcp and 3478/udp of this server; your devices connect with an invite link"
 else
   say "2/4 Tailscale"
   if ! command -v tailscale >/dev/null; then
@@ -235,14 +280,15 @@ HARDEN="${WITH_HARDEN:-1}"
 [ "${TASKDESK_IMAGE_BUILD:-0}" = 1 ] && HARDEN=0
 SR_STEP=install
 report step install running "Node, Claude Code, Chrome, Docker and the Taskdesk service (10 to 15 minutes)"
-WITH_HARDEN="$HARDEN" TASKDESK_MULTIPLAYER=1 "$DIR/scripts/install-server.sh" \
-  | sed '/^Left for you/,$d'
-[ "${PIPESTATUS[0]}" = 0 ] || die "install-server.sh failed (see above and $LOG)"
+rc=0
+WITH_HARDEN="$HARDEN" TASKDESK_MULTIPLAYER=1 "$DIR/scripts/install-server.sh" 8>&- \
+  | sed -u '/^Left for you/,$d' || rc=${PIPESTATUS[0]}
+[ "$rc" = 0 ] || die "install-server.sh failed (see above and $LOG)"
 report step install "done"
 SR_STEP=""
 
 # An SSH login shows /etc/taskdesk/motd (the address, or the step that is left) and, on the Taskdesk network, a fresh
-# join code until the first device joined (taskdesk-join --motd).
+# invite link until the first device joined (taskdesk-join --motd).
 install -d -m 0755 /etc/update-motd.d
 cat >/etc/update-motd.d/90-taskdesk <<'MOTD'
 #!/bin/sh
@@ -263,8 +309,11 @@ LATER_HARDEN="$([ "$HARDEN" = 1 ] && echo 0 || echo "${WITH_HARDEN:-1}")"
 if [ "$NETWORK" = mesh ]; then
   say "4/4 The Taskdesk network"
   # mesh-first.sh reports its own steps (network, person, harden, join) to the setup page.
-  TASKDESK_SETUP_HARDENED="$HARDEN" WITH_HARDEN="$LATER_HARDEN" "$DIR/scripts/server/mesh-first.sh"
+  TASKDESK_SETUP_HARDENED="$HARDEN" WITH_HARDEN="$LATER_HARDEN" "$DIR/scripts/server/mesh-first.sh" 8>&-
 else
   say "4/4 On your tailnet"
-  WITH_HARDEN="$LATER_HARDEN" "$DIR/scripts/server/tailnet.sh"
+  WITH_HARDEN="$LATER_HARDEN" "$DIR/scripts/server/tailnet.sh" 8>&-
 fi
+
+echo
+echo "Taskdesk is open source. If it saves you time, a star helps others find it: https://github.com/taskdeskdev/taskdesk"

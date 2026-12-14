@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { signConfig, parseIdentities, isMachO, signOrder, codesignArgs, isLibrary, signatureProblems, parseNotary, notaryArgs, macFeed, spctlAccepted, codeIn, macNames, LEGACY_UNIVERSAL_UNTIL, DMG_LAYOUT, dmgSpec } from './mac-sign.mjs';
+import { signConfig, parseIdentities, isMachO, signOrder, codesignArgs, isLibrary, signatureProblems, parseNotary, notaryArgs, macFeed, spctlAccepted, codeIn, macNames, LEGACY_UNIVERSAL_UNTIL, DMG_LAYOUT, dmgSpec, loginsEntitlements, loginsStamp, loginsZipName } from './mac-sign.mjs';
 
 const full = { MAC_CSC_P12_B64: 'cDEy', MAC_CSC_PASSWORD: 'pw', ASC_KEY_P8_B64: 'cDg=', ASC_KEY_ID: 'KEYID', ASC_ISSUER_ID: 'issuer' };
 
@@ -133,16 +133,18 @@ test('macNames: one zip, feed and dmg per architecture; the universal bridge kee
   assert.throws(() => macNames(undefined), /Unknown Mac architecture/);
 });
 
-test('the universal bridge has a removal date three months out and the release workflow names it', () => {
-  assert.match(LEGACY_UNIVERSAL_UNTIL, /^\d{4}-\d{2}-\d{2}$/);
+test('the universal bridge has a removal date and the release workflow names it', () => {
+  assert.equal(LEGACY_UNIVERSAL_UNTIL, '2026-12-20');
   const wf = fs.readFileSync(new URL('../.github/workflows/desktop-release.yml', import.meta.url), 'utf8');
   assert.ok(wf.includes(LEGACY_UNIVERSAL_UNTIL), 'desktop-release.yml must say when the universal bridge goes');
+  const docs = fs.readFileSync(new URL('../docs/RELEASING.md', import.meta.url), 'utf8');
+  assert.ok(docs.includes(LEGACY_UNIVERSAL_UNTIL), 'docs/RELEASING.md must say when the universal bridge goes');
 });
 
 test('dmg layout: the app left, the Applications link right, the window as big as the background art', () => {
   const spec = dmgSpec({ app: '/tmp/x/Taskdesk.app', background: '/r/assets/dmg/background.png', icon: '/r/assets/Taskdesk.icns' });
   assert.equal(spec.title, 'Taskdesk');
-  assert.equal(spec.format, 'UDZO');
+  assert.equal(spec.format, 'ULMO');
   assert.deepEqual(spec.contents, [
     { x: 165, y: 220, type: 'file', path: '/tmp/x/Taskdesk.app', name: 'Taskdesk.app' },
     { x: 495, y: 220, type: 'link', path: '/Applications', name: 'Applications' },
@@ -163,4 +165,17 @@ test('dmg layout: the app left, the Applications link right, the window as big a
 test('dmgbuild is pinned with hashes', () => {
   const req = fs.readFileSync(new URL('./dmg-requirements.txt', import.meta.url), 'utf8');
   for (const pkg of ['dmgbuild', 'ds-store', 'mac-alias']) assert.match(req, new RegExp(`^${pkg}==\\d+\\.\\d+\\.\\d+ \\\\\\n\\s+--hash=sha256:[0-9a-f]{64}$`, 'm'), pkg);
+});
+
+test('the logins helper: its App ID and one keychain group from the profile team, the zip names the source stamp', () => {
+  const e = loginsEntitlements('ABCDE12345');
+  assert.match(e, /<key>com\.apple\.application-identifier<\/key><string>ABCDE12345\.dev\.taskdesk\.app\.logins<\/string>/);
+  assert.match(e, /<key>keychain-access-groups<\/key><array><string>ABCDE12345\.dev\.taskdesk\.logins<\/string><\/array>/);
+  assert.throws(() => loginsEntitlements(''), /no team/);
+  assert.throws(() => loginsEntitlements('ABC</string>'), /no team/);
+  // The same 12 hex install.sh cuts from `shasum native/loginskey.swift`.
+  const src = fs.readFileSync(new URL('../native/loginskey.swift', import.meta.url));
+  const stamp = loginsStamp(src);
+  assert.match(stamp, /^[0-9a-f]{12}$/);
+  assert.equal(loginsZipName(stamp, 'arm64'), `TaskdeskLogins-${stamp}-darwin-arm64.zip`);
 });

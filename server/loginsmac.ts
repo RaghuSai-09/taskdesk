@@ -15,9 +15,25 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { slugOf } from './onepass.ts';
 import { type Sealed, SEALED_V, aadFor, seal } from './sealed.ts';
 
-export const loginsHelperPath = () => process.env.TASKDESK_LOGINS_HELPER || path.join(os.homedir(), '.taskdesk', 'bin', 'taskdesk-logins');
+/** The signed helper of a release (install.sh fetches it: TaskdeskLogins.app, whose keychain group binds the key to
+ *  it; docs/logins.md "Bound to the signed helper"), else the one built on this Mac. */
+export const signedHelperPath = () => path.join(os.homedir(), '.taskdesk', 'bin', 'TaskdeskLogins.app', 'Contents', 'MacOS', 'taskdesk-logins');
+export const loginsHelperPath = () => {
+  if (process.env.TASKDESK_LOGINS_HELPER) return process.env.TASKDESK_LOGINS_HELPER;
+  const signed = signedHelperPath();
+  return fs.existsSync(signed) ? signed : path.join(os.homedir(), '.taskdesk', 'bin', 'taskdesk-logins');
+};
 export const loginsKeyFile = () => process.env.TASKDESK_LOGINS_KEY_FILE || path.join(os.homedir(), '.taskdesk', 'logins-key.json');
 export const hasLoginsHelper = () => fs.existsSync(loginsHelperPath());
+/** Whether the helper here carries the keychain group (the signed bundle of a release: a new key is bound to it), as
+ *  its `pubkey` says; the hello then names `logins-bind`. Read once per connection (`refreshBind`). */
+let bindable = false;
+export const canBindHere = () => bindable;
+export async function refreshBind(): Promise<boolean> {
+  if (!hasLoginsHelper()) return (bindable = false);
+  const r = await helper(['pubkey'], null, () => {});
+  return (bindable = r.canBind === true);
+}
 
 /** Runs the helper: `input` on stdin, the first JSON line of stdout. `keep`: resolve on the first line and let it run
  *  on (the code dialog). Tests replace it. */
@@ -188,13 +204,15 @@ export const _state = () => ({ queue: queue.map((p) => p.a.id), showing: showing
 
 // ---------- this computer as a device of its own (docs/logins.md "Devices") ----------
 
-/** Set up this computer for passwords (the person's click in the app, Settings › Passwords › This computer): the
- *  helper makes this computer's logins key in the Secure Enclave if there is none and gives its public half. */
-export async function registerHere(): Promise<{ ok: boolean; publicKey?: string; host?: string; error?: string }> {
+/** Set up this computer for passwords (the person's click in the app, Settings › Passwords and keys › Your devices › Computers): the
+ *  helper makes this computer's logins key in the Secure Enclave if there is none and gives its public half, and
+ *  whether the key is bound to the signed helper. `rebind` (Set up again): a signed helper replaces a key of before
+ *  with a bound one. */
+export async function registerHere(rebind = false): Promise<{ ok: boolean; publicKey?: string; host?: string; bound?: boolean; error?: string }> {
   if (!hasLoginsHelper()) return { ok: false, error: 'The Touch ID helper is missing on this computer (scripts/install.sh builds it; it needs a Mac with Touch ID or a password).' };
-  const r = await helper(['key'], null, () => {});
+  const r = await helper(rebind ? ['key', '--rebind'] : ['key'], null, () => {});
   if (typeof r.publicKey !== 'string') return { ok: false, error: typeof r.error === 'string' ? r.error : 'The Secure Enclave made no key.' };
-  return { ok: true, publicKey: r.publicKey, host: os.hostname().replace(/\.local$/, '') };
+  return { ok: true, publicKey: r.publicKey, host: os.hostname().replace(/\.local$/, ''), bound: r.bound === true };
 }
 
 export type ShareVault = { slug: string; name: string; level: 'free' | 'approval' | 'never'; keepMac: Sealed };

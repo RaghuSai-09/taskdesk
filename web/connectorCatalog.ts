@@ -29,7 +29,6 @@ export const CATALOG: CatalogEntry[] = [
   { id: "slack", title: "Slack", about: "Read, search and post messages as you", add: "slack", how: "key", group: "work", popular: true, color: "#4a154b" }, // i18n-ignore
   { id: "zoom", title: "Zoom", about: "Meetings and recordings", add: "io.github.zoom/zoom-meetings", how: "app", group: "work", color: "#0b5cff" }, // i18n-ignore
   { id: "calcom", title: "Cal.com", about: "Bookings and event types", add: "calcom", how: "key", group: "work", color: "#292929" }, // i18n-ignore
-  { id: "dropbox", title: "Dropbox", about: "Files and shared folders", add: "https://mcp.dropbox.com/mcp", how: "login", group: "work", color: "#0061ff" }, // i18n-ignore
   { id: "box", title: "Box", about: "Files, folders and metadata", add: "https://mcp.box.com/mcp", how: "app", group: "work", color: "#0061d5" }, // i18n-ignore
   { id: "notion", title: "Notion", about: "Search, read and edit pages and databases", add: "com.notion/mcp", how: "login", group: "tasks", popular: true, color: "#191919" }, // i18n-ignore
   { id: "atlassian", title: "Jira and Confluence", about: "Issues, pages and Loom (Atlassian)", add: "com.atlassian/atlassian-mcp-server", how: "login", group: "tasks", color: "#0052cc" }, // i18n-ignore
@@ -66,7 +65,6 @@ export const CATALOG: CatalogEntry[] = [
   { id: "mixpanel", title: "Mixpanel", about: "Events, funnels and reports", add: "https://mcp.mixpanel.com/mcp", how: "login", group: "data", color: "#7856ff" }, // i18n-ignore
   { id: "datadog", title: "Datadog", about: "Metrics, logs and monitors", add: "https://mcp.datadoghq.com/api/unstable/mcp-server/mcp", how: "login", group: "data", color: "#632ca6" }, // i18n-ignore
   { id: "pagerduty", title: "PagerDuty", about: "Incidents and on-call", add: "io.github.PagerDuty/pagerduty-mcp", how: "app", group: "data", color: "#06ac38" }, // i18n-ignore
-  { id: "figma", title: "Figma", about: "Design files and components", add: "com.figma.mcp/mcp", how: "login", group: "design", color: "#a259ff" }, // i18n-ignore
   { id: "canva", title: "Canva", about: "Create, edit and export designs", add: "com.canva.mcp/mcp", how: "login", group: "design", color: "#00c4cc" }, // i18n-ignore
   { id: "miro", title: "Miro", about: "Boards and sticky notes", add: "https://mcp.miro.com/mcp", how: "login", group: "design", color: "#ffd02f" }, // i18n-ignore
   { id: "webflow", title: "Webflow", about: "Sites, pages and CMS", add: "com.webflow/mcp", how: "login", group: "design", color: "#146ef5" }, // i18n-ignore
@@ -99,6 +97,30 @@ export const byAgent = (e: Pick<CatalogEntry, "how">) => e.how === "key" || e.ho
 // Parts of an address or registry name that say nothing about the service.
 const GENERIC = ["mcp", "com", "io", "net", "ai", "app", "dev", "api", "v1", "v2", "server", "github", "www"];
 
+/**
+ * Google: the open connector (workspace-mcp) needs a Google OAuth client, and a self-hosted install ships none
+ * (kit/docs/connectors.md "Google": Google's terms keep Taskdesk's own clients out of this repository; only Taskdesk
+ * Cloud servers have them). So the brief tries every way without a new Google Cloud project first, in this order:
+ * which account; a client already here (the key store, or Taskdesk Cloud's); on a person's own computer Claude's own
+ * Gmail/Calendar/Drive connectors (a shared server's Claude accounts are setup tokens everyone shares, which carry no
+ * one's claude.ai connectors); and only then a card that says why a project is needed and what it takes, the project
+ * itself only after a yes.
+ */
+function googleSteps({ shared, signIn }: { shared: boolean; signIn: (n: string) => string }): string[] {
+  const add = `\`taskdesk add google --account <short name> --email <address>\`, then sign it in: ${signIn("<the connector's name>")} Only a step only I can do goes on a card.`;
+  const kit = 'the kit is two folders up from `readlink -f "$(command -v taskdesk)"`';
+  return [
+    "Ask me on a card which Google account to connect (offer the addresses you know from my saved logins), unless only one fits.",
+    `Use a Google OAuth client that is already here: \`taskdesk secret list --all\` names GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET (someone of the team made one; never print a value), or this is a Taskdesk Cloud server and \`/etc/taskdesk/oauth/google.json\` has a \`desktop\` client (the kit takes it by itself). Then ${add}`,
+    ...(!shared
+      ? [
+          `No client here: on this computer of mine, offer Claude's own Gmail, Google Calendar and Google Drive connectors on a card, when Claude Code here is signed in with my claude.ai login (\`claude auth status\`; an API key or a long-lived setup token does not count). They need no Google Cloud project: I turn them on at claude.ai › Settings › Connectors and Claude sessions here get them by themselves (\`claude mcp list\` shows them as "claude.ai Gmail" and so on). Say on the card that they reach only Claude sessions, not Codex, Antigravity or other models, and have fewer tools than the open connector (no archive, labels or filters in Gmail). On my pick, wait until I turned them on, then check them.`,
+        ]
+      : []),
+    `Only when none of these fits${shared ? "" : " (or I want the open connector after all)"}: put up one card that says why a Google Cloud project is needed (Google gives no OAuth client without one, and this install has none yet) and what it takes (about 10 minutes in the Google Cloud console under my Google account: a project, the APIs, the consent screen published, a Desktop client; one client serves the whole team), with No as an option. Never start a project on your own. Only on my yes: make it yourself in ${shared ? "the server browser" : "the browser"} (sign in with \`login_fill\` where you can), following the kit's docs/connectors.md, section "Google" (${kit}). Import its JSON with \`taskdesk secret import <file>\` (never print it), delete the file, \`taskdesk apply\`, then ${add}`,
+  ];
+}
+
 /** Is an entry already connected? A connector named like the entry, or one whose name starts with it (google-work). */
 export function connectedAs(e: CatalogEntry, names: string[]): string | null {
   const id = e.id.toLowerCase();
@@ -107,6 +129,17 @@ export function connectedAs(e: CatalogEntry, names: string[]): string | null {
     const x = n.toLowerCase();
     return x === id || x.startsWith(`${id}-`) || last.includes(x);
   }) ?? null;
+}
+
+// Connector names that do not start with the catalog id (the kit calls Microsoft 365 "microsoft").
+const NAME_ALIAS: Record<string, string> = { microsoft: "ms365" };
+
+/** The catalog entry of a connected connector, by its name (google-work, hubspot-acme, microsoft-janik), or null. */
+export function entryOf(name: string): CatalogEntry | null {
+  const x = name.toLowerCase();
+  const head = x.split("-")[0];
+  const id = NAME_ALIAS[head] ?? head;
+  return CATALOG.find((e) => e.id === id) ?? CATALOG.find((e) => connectedAs(e, [x]) === x) ?? null;
 }
 
 /** The name a new connector got: the one in `after` that was not in `before`. */
@@ -122,10 +155,12 @@ export function connectPrompt(e: CatalogEntry, { shared = false, failed }: { sha
   const name = e.id;
   // On a shared server Taskdesk's own sign-in (its link comes back to the server); on a computer on its own the kit's,
   // which comes back to localhost.
+  const kitSignIn = (n: string, browser: string) =>
+    `\`taskdesk gateway login ${n} --start\` gives the link (JSON, \`url\`); open it in ${browser} and sign in; the browser then ends on a http://localhost:53682/callback… page that does not load: pass that whole address to \`taskdesk gateway login --finish '<address>'\`.`;
   const signIn = (n: string) =>
     shared
       ? `\`api\` POST /api/logins/login with {"name": "${n}"} gives the link; open it in the server browser and finish it with \`login_fill\`.`
-      : `\`taskdesk gateway login ${n} --start\` gives the link (JSON, \`url\`); open it in Chrome and sign in; the browser then ends on a http://localhost:53682/callback… page that does not load: pass that whole address to \`taskdesk gateway login --finish '<address>'\`.`;
+      : kitSignIn(n, "Chrome");
   const redirectStep = shared
     ? `the address from \`api\` GET /api/logins/redirect?name=${name}`
     : "`http://localhost:53682/callback`";
@@ -147,7 +182,9 @@ export function connectPrompt(e: CatalogEntry, { shared = false, failed }: { sha
               `Then the sign-in: ${signIn(name)} Only a step only I can do (2FA, a consent only I may give) goes on a card, with the link.`,
               "When the service has no developer console for me, or another official way works without an own app (a personal access token), use that instead.",
             ]
-          : e.how === "account"
+          : e.id === "google"
+            ? googleSteps({ shared, signIn })
+            : e.how === "account"
             ? [
                 `Ask me on a card which ${e.title} account to connect (offer the addresses you know from my saved logins), unless only one fits.`,
                 `\`taskdesk add ${e.add} --account <short name> --email <address>\`, then sign it in: ${signIn("<the connector's name>")} Only a step only I can do goes on a card.`,
@@ -155,6 +192,11 @@ export function connectPrompt(e: CatalogEntry, { shared = false, failed }: { sha
             : [
                 `\`taskdesk add ${e.add} --name ${name}\`.`,
                 `Sign it in: ${signIn(name)} Only a step only I can do (2FA, a consent only I may give) goes on a card, with the link.`,
+                // Vercel, Intercom and Square register apps only for a return address on this machine (localhost), not
+                // for the server's https one: the kit's own sign-in uses localhost and works from the server browser.
+                ...(shared
+                  ? [`When the service refuses this server's return address (the registration or sign-in names the redirect URI, "invalid_redirect_uri", "not in allowlist"), sign in the kit's way instead: ${kitSignIn(name, "the server browser")}`]
+                  : []),
               ];
   return `Connect ${e.title} as a connector for all my agents, and do every step yourself.
 ${failed ? `\nConnecting it right on the Connectors page failed: ${failed}\n` : ""}

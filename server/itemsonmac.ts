@@ -8,7 +8,7 @@
 // - items-ask (here → Mac): the request shown on the Mac too; Touch ID there, then the Mac reads or changes itself and
 //   answers with items-local. First answer wins (phone or Mac), deny wins, the other side's dialog closes
 //   (logins-dismiss, the same as loginsonmac.ts).
-import { type LoginGrant, approveLogin, approvingChange, changeDone, changesWaiting, denyLogin, getLoginGrant, markSent, failChange, pauseVaults, onLoginGrantChange, openLoginGrants, unmarkSent, phoneKeyOf, setMacVaults, syncItemVaults, vaultsOf, phoneNeeds, setPhoneToken } from './sitelogins.ts';
+import { type LoginGrant, approveLogin, approvingChange, changeDone, changesWaiting, denyLogin, getLoginGrant, markSent, failChange, pauseVaults, onLoginGrantChange, openLoginGrants, unmarkSent, phoneKeyOf, removedVaults, setMacVaults, syncItemVaults, vaultsOf, phoneNeeds, setPhoneToken } from './sitelogins.ts';
 import { guardNotify, itemsCall, macDoesItems, macGuardOf, setItemsEvent } from './macchannel.ts';
 import { changeLines, changeSecretsOf } from './itemlogins.ts';
 
@@ -47,6 +47,16 @@ export function syncItemVaultsNow(person: string, only?: string): string[] {
   return vs.map((v) => v.slug).filter((slug) => notifyMac(macPerson(person), { t: 'items-sync-now', vault: slug }, 'items'));
 }
 
+/** Tells the person's computer to forget its tokens for vaults the person removed (all of them, or those of `only`
+ *  that are removed): it deletes them from its Keychain and stops reading them. Without this a removed vault kept
+ *  being read there every few minutes (a Keychain prompt each time the helper changed) and came back with its next
+ *  list. Returns the slugs sent. */
+export function forgetOnMac(person: string, only?: unknown[]): string[] {
+  const removed = removedVaults(person);
+  const slugs = Object.keys(removed).filter((s) => !only || only.includes(s));
+  return slugs.filter((slug) => notifyMac(macPerson(person), { t: 'items-forget', vault: slug, before: removed[slug] }, 'items'));
+}
+
 export async function approveOnPhone(person: string, grantId: string, body: Record<string, unknown>): Promise<LoginGrant> {
   const g = getLoginGrant(grantId);
   if (!g || g.person !== person) throw new Error('No such request.');
@@ -61,7 +71,7 @@ export async function approveOnPhone(person: string, grantId: string, body: Reco
   }
   if (g.kind === 'change') {
     // iPhone builds before login_change send no signature (they try to open vault tokens instead).
-    if (!signed) throw new Error('This phone sent no signed change. Update Taskdesk on the phone (TestFlight) and approve again; the Computer guard must be paired (Settings → Your computer).');
+    if (!signed) throw new Error('This phone sent no signed change. Update Taskdesk on the phone (TestFlight) and approve again; the Computer guard must be paired (Settings › Your computer).');
     // The Mac checks the phone's signature with the key of the iPhone it is paired with: a Mac without one (a new Mac,
     // or paired with another iPhone) refuses every phone-signed change. Say so now and keep the request open, so the
     // person can still approve it on the Mac with Touch ID.
@@ -85,7 +95,7 @@ export async function approveOnPhone(person: string, grantId: string, body: Reco
  *  (a new Mac, or the pairing was forgotten). Unknown (an older Mac, offline) is not refused here. */
 function macNotPaired(person: string, _signed: { text: string; signature: string }): string | null {
   if (guardOf(macPerson(person))?.paired !== false) return null;
-  return 'Your computer is not paired with this phone, so it cannot make what you approve here. Approve it on the computer instead: the Taskdesk app on the computer shows the request with "Approve with Touch ID". To approve on the phone again, pair it: iPhone → Settings → Your computer → Pair.';
+  return 'Your computer is not paired with this phone, so it cannot make what you approve here. Approve it on the computer instead: the Taskdesk app on the computer shows the request with "Approve with Touch ID". To approve on the phone again, pair it: iPhone → Settings › Your computer.';
 }
 
 /** Shows an open request in the Mac's Touch ID dialog (again): a change, or a login or card of item vaults. False when
@@ -184,7 +194,12 @@ function sendConfig(person: string | null, p: string) {
 export async function onItemsEvent(person: string | null, m: Record<string, unknown>): Promise<void> {
   const p = person ?? '';
   // Which vaults the Mac holds a token for (Macs before this send none: then nothing is refused early).
-  if (m.t === 'items-hello' || m.t === 'items-sync') setMacVaults(p, m.changeable);
+  if (m.t === 'items-hello' || m.t === 'items-sync') {
+    setMacVaults(p, m.changeable);
+    // A vault the person removed that the computer still holds a token for (it was offline then, or ran an older
+    // build): it forgets it now, unless it was set up there again since (the computer checks `before`).
+    forgetOnMac(p, Array.isArray(m.changeable) ? m.changeable : []);
+  }
   if (m.t === 'items-hello') {
     sendConfig(person, p);
     for (const g of changesWaiting(p)) void runChange(g);
@@ -206,7 +221,7 @@ export async function onItemsEvent(person: string | null, m: Record<string, unkn
     for (const raw of Array.isArray(m.vaults) ? m.vaults.slice(0, 50) : []) {
       const v = raw as { name?: unknown; account?: unknown; sealed?: unknown };
       try {
-        setPhoneToken(p, { name: v.name, account: v.account, sealed: v.sealed });
+        setPhoneToken(p, { name: v.name, account: v.account, sealed: v.sealed, addedAt: (raw as { addedAt?: unknown }).addedAt }, true);
         console.log(`[logins] ${p || 'single'}: the computer shared ${String(v.name).slice(0, 60)} with the phone`);
       } catch (e) {
         console.log(`[logins] ${p || 'single'}: the computer's copy of ${String(v.name).slice(0, 60)} for the phone was refused (${(e as Error).message})`);

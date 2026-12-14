@@ -12,7 +12,14 @@ test('Chrome on Windows: per machine first, then per person; none found means th
   const perPerson = 'C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe';
   assert.equal(p.findChrome('win32', env, (f) => f === perPerson), perPerson);
   assert.equal(p.findChrome('win32', env, () => false), null);
-  assert.equal(p.findChrome('darwin', env, () => true), null, 'the Mac uses open -a');
+});
+
+test('Chrome on the Mac: /Applications or ~/Applications, else null (the default browser opens the page)', () => {
+  const sys = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  const own = '/Users/alice/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  assert.equal(p.findChrome('darwin', { HOME: '/Users/alice' }, (f) => f === sys), sys);
+  assert.equal(p.findChrome('darwin', { HOME: '/Users/alice' }, (f) => f === own), own);
+  assert.equal(p.findChrome('darwin', { HOME: '/Users/alice' }, () => false), null);
 });
 
 test('Chrome on Linux comes from the PATH', () => {
@@ -33,6 +40,13 @@ test('menu keys: ⌘ on the Mac, Ctrl elsewhere', () => {
 test('--server=… from the command line', () => {
   assert.equal(p.serverArg(['Taskdesk.exe', '--server=https://taskdesk.example.com']), 'https://taskdesk.example.com');
   assert.equal(p.serverArg(['Taskdesk.exe']), null);
+});
+
+test('restartArgs: a link that opened the app and a --server= pick are not handed to the new process', () => {
+  assert.deepEqual(p.restartArgs(['--no-sandbox', 'taskdesk://join?k=abc', '--server=https://taskdesk.example.com', 'x y']), ['--no-sandbox', 'x y']);
+  assert.deepEqual(p.restartArgs(['TASKDESK://setup?c=tdc1_x']), [], 'the scheme match is not case-sensitive');
+  assert.deepEqual(p.restartArgs(['--safe', 'https://taskdesk.example.com']), ['--safe', 'https://taskdesk.example.com']);
+  assert.deepEqual(p.restartArgs(null), []);
 });
 
 test('Windows: PowerShell runs a script encoded', () => {

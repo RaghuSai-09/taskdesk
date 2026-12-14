@@ -28,10 +28,12 @@ struct MeshServer: Equatable, Codable {
 /// server's own network and a proxy on 127.0.0.1 that only answers requests carrying its per-start secret. No VPN
 /// profile, no Network Extension, no Tailscale app: only the app's own requests go over it.
 ///
-/// The node runs while the app is in front and stops in the background (`TaskdeskApp`); the next request starts it
-/// again (`ensure`), also a notification button's in the background. Each start has a new port and secret, so every
-/// request is built against `current` right before it goes out (`API.ready`, `API.fresh`). A change of the phone's
-/// network does not start it again: the running node is told (`watchNetwork`).
+/// The node runs while the app is in front and stops in the background (`TaskdeskApp`), once the sends on their way
+/// are done (`began`/`ended`); the next request starts it again (`ensure`, one start shared by every waiting request),
+/// also a notification button's in the background. Each start has a new port and secret, so every request is built
+/// against `current` right before it goes out (`API.ready`, `API.fresh`). A change of the phone's network does not
+/// start it again: the running node is told (`watchNetwork`). How requests wait and go out again: `API.perform` and
+/// `ConnectionRules` (docs/mesh.md "Requests and the connection").
 enum MeshNet {
     struct Endpoint: Equatable {
         var listen: String // "127.0.0.1:<port>"
@@ -53,6 +55,9 @@ enum MeshNet {
     /// The running node's proxy, nil while it is stopped.
     static var current: Endpoint? { lock.withLock { running } }
 
+    /// The node runs, and it is this server's (requests of another server's pairing must not go through it).
+    static func isRunning(for server: MeshServer) -> Bool { lock.withLock { running != nil && runningFor == server } }
+
     /// Tests only: a node "running" at this address.
     static func setCurrentForTests(_ e: Endpoint?, server: MeshServer? = nil) { lock.withLock { running = e; runningFor = e == nil ? nil : server } }
 
@@ -64,18 +69,71 @@ enum MeshNet {
         return Endpoint(listen: listen, secret: secret, ip: o["ip"] as? String ?? "")
     }
 
-    /// The node for this server, started when it is not running. The join key goes in only until the node is
-    /// registered (its keys are then in the state folder) and is deleted after the first start that worked.
-    static func ensure(_ server: MeshServer) async throws -> Endpoint {
+    /// The connection's one state (docs/mesh.md, "Requests and the connection"): what a request finds.
+    enum State: Equatable {
+        /// No node (the app was in the background, or nothing asked yet): the next request starts it.
+        case stopped
+        /// One start is under way; every request waits for that same start.
+        case starting
+        /// The node runs and its requests get answers.
+        case ready
+        /// The node runs, but the phone's network just changed or its requests get no answer: requests wait and go
+        /// out again (ConnectionRules), the node may start again.
+        case recovering
+    }
+
+    static var state: State {
+        lock.withLock {
+            if running == nil { return starting != nil ? .starting : .stopped }
+            return settlingLocked() || failingSince != nil ? .recovering : .ready
+        }
+    }
+
+    /// The start under way, shared by every request that waits for the node (one start, never one per request; a start
+    /// that failed is not tried again by each waiting request in turn, each up to a minute).
+    nonisolated(unsafe) private static var starting: Task<Endpoint, Error>?
+    nonisolated(unsafe) private static var startingFor: MeshServer?
+
+    /// The node for this server, started when it is not running; every caller of a start under way waits for the same
+    /// one. `within`: wait at most so long (the start goes on for the next request); nil: until it is done.
+    /// The join key goes in only until the node is registered (its keys are then in the state folder) and is deleted
+    /// after the first start that worked.
+    static func ensure(_ server: MeshServer, within: TimeInterval? = nil) async throws -> Endpoint {
         if let e = lock.withLock({ runningFor == server ? running : nil }) { return e }
-        return try await withCheckedThrowingContinuation { c in
+        let start: Task<Endpoint, Error> = lock.withLock {
+            if let s = starting, startingFor == server { return s }
+            let s = Task<Endpoint, Error>.detached { try await startNode(server) }
+            starting = s
+            startingFor = server
+            return s
+        }
+        guard let within else { return try await start.value }
+        return try await withThrowingTaskGroup(of: Endpoint?.self) { g in
+            g.addTask { try await start.value }
+            g.addTask { try await Task.sleep(nanoseconds: UInt64(max(within, 0.1) * 1_000_000_000)); return nil }
+            defer { g.cancelAll() }
+            if let first = try await g.next(), let e = first { return e }
+            throw APIError.mesh(tr("it is still starting"))
+        }
+    }
+
+    /// One start of the node (on the node's queue: start and stop never overlap).
+    private static func startNode(_ server: MeshServer) async throws -> Endpoint {
+        try await withCheckedThrowingContinuation { c in
             queue.async {
-                if let e = lock.withLock({ runningFor == server ? running : nil }) { return c.resume(returning: e) }
+                let done = { (r: Result<Endpoint, Error>) in
+                    lock.withLock { if startingFor == server { starting = nil; startingFor = nil } }
+                    c.resume(with: r)
+                }
+                if let e = lock.withLock({ runningFor == server ? running : nil }) { return done(.success(e)) }
                 if lock.withLock({ running != nil }) { // another server's node (a new pairing): end it first
                     lock.withLock { running = nil; runningFor = nil }
                     MobileStop()
                 }
-                let key = readKey() ?? ""
+                // The phone's network is watched from the first start on, before it: the start below names its
+                // current interface.
+                watchNetwork()
+                let key = readKey(server) ?? ""
                 let dir = stateDir(server)
                 try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 // The interface the node binds to is the process's (tailscale's netmon), not the node's: name the
@@ -84,27 +142,70 @@ enum MeshNet {
                 if let primary = currentPrimary() { MobileNetworkChanged(primary, "") }
                 var err: NSError?
                 let json = MobileStart(server.control, key, dir.path, hostname, server.target, &err)
-                if let err { return c.resume(throwing: APIError.mesh(err.localizedDescription)) }
-                guard let e = endpoint(from: json) else { return c.resume(throwing: APIError.mesh(tr("unexpected answer from the network"))) }
-                lock.withLock { running = e; runningFor = server }
-                if !key.isEmpty { deleteKey() }
-                watchNetwork()
-                c.resume(returning: e)
+                if let err { return done(.failure(APIError.mesh(err.localizedDescription))) }
+                guard let e = endpoint(from: json) else { return done(.failure(APIError.mesh(tr("unexpected answer from the network")))) }
+                let stopNow = lock.withLock { () -> Bool in
+                    running = e; runningFor = server; failingSince = nil
+                    // The app went to the background while it started and nothing waits for it: end it again.
+                    let s = stopAfterStart && !inFront && inFlight == 0
+                    stopAfterStart = false
+                    if s { running = nil; runningFor = nil }
+                    return s
+                }
+                if !key.isEmpty { deleteKey(server) }
+                if stopNow { MobileStop() }
+                done(.success(e))
             }
         }
     }
 
-    /// Ends the node (the app went to the background). The next request starts it again.
+    /// Ends the node (the app went to the background). The next request starts it again. Requests still on their way
+    /// through it (a send the person made right before leaving the app; `API` keeps the app running for it) finish
+    /// first: the node ends when the last one is done (`ended`). A start under way ends right after it.
     static func stop() {
-        lock.withLock { inFront = false; failingSince = nil }
-        guard current != nil else { return }
-        lock.withLock { running = nil; runningFor = nil }
-        queue.async { MobileStop() }
+        let now = lock.withLock { () -> Bool in
+            inFront = false
+            if inFlight > 0 { stopWhenIdle = true; return false }
+            if running == nil { if starting != nil { stopAfterStart = true }; failingSince = nil; return false }
+            running = nil; runningFor = nil; failingSince = nil
+            return true
+        }
+        if now { queue.async { MobileStop() } }
     }
 
-    /// The app is in front again (the node may start in the background of a network change only while it is).
-    static func cameToFront() { lock.withLock { inFront = true } }
+    /// The app is in front again (the node may start in the background of a network change only while it is). A node
+    /// that kept running (a quick switch to another app) is told to look at the phone's network again, as after a
+    /// network change: its sockets may have gone stale while the app slept.
+    static func cameToFront() {
+        let wake = lock.withLock { () -> Bool in
+            inFront = true
+            stopWhenIdle = false
+            stopAfterStart = false
+            return running != nil
+        }
+        if wake { tell(currentPrimary() ?? "") }
+    }
     nonisolated(unsafe) private static var inFront = true
+    /// The app is in front (`cameToFront`/`stop`).
+    static var isInFront: Bool { lock.withLock { inFront } }
+    nonisolated(unsafe) private static var stopWhenIdle = false
+    nonisolated(unsafe) private static var stopAfterStart = false
+    /// Requests on their way through the node (`began`/`ended`, API.perform).
+    nonisolated(unsafe) private static var inFlight = 0
+
+    /// A request goes out through the node (`API`); `ended` when it is done.
+    static func began() { lock.withLock { inFlight += 1 } }
+    static func ended() {
+        let stopNow = lock.withLock { () -> Bool in
+            inFlight = max(0, inFlight - 1)
+            guard inFlight == 0, stopWhenIdle, !inFront else { return false }
+            stopWhenIdle = false
+            guard running != nil else { return false }
+            running = nil; runningFor = nil; failingSince = nil
+            return true
+        }
+        if stopNow { queue.async { MobileStop() } }
+    }
 
     /// Starts the node again: when a request through it got no answer (`API.send`), at most every `retryGap` seconds
     /// (a server that is really down does not make it start again and again), and never within `settle` seconds of a
@@ -136,7 +237,7 @@ enum MeshNet {
     static let stuckAfter: TimeInterval = 20
 
     /// The phone's network changed within the last `settle` seconds and the node is not stuck: a request that failed
-    /// is worth one more try on the same node after a moment (`API.overNewNode`).
+    /// is worth one more try on the same node after a moment (`ConnectionRules`, `API.perform`).
     static var settling: Bool { lock.withLock { settlingLocked() } }
 
     private static func settlingLocked(now: Date = Date()) -> Bool {
@@ -213,21 +314,48 @@ enum MeshNet {
 
     /// Tests only: forget the last network and the last start-again; `front: false` keeps a test from starting a
     /// real node after a start-again.
-    static func resetWatchForTests(front: Bool) { lock.withLock { lastNetwork = nil; lastRestart = .distantPast; lastChange = .distantPast; failingSince = nil; inFront = front } }
+    static func resetWatchForTests(front: Bool) {
+        lock.withLock {
+            lastNetwork = nil; lastRestart = .distantPast; lastChange = .distantPast; failingSince = nil; inFront = front
+            inFlight = 0; stopWhenIdle = false; stopAfterStart = false
+        }
+    }
 
-    /// Leaves the server for good (unpair, or a new pairing): the node, its keys and a join key not used yet.
-    /// `after`: a last request that must still go out over the node (Push.forget), at most 5 s.
+    /// Leaves the server for good (it was removed from the saved servers, or joins again with a new code): the node,
+    /// its keys and a join key not used yet. `after`: a last request that must still go out over the node
+    /// (Push.unregister), at most 5 s.
     static func forget(_ server: MeshServer, after: Task<Void, Never>? = nil) {
-        deleteKey()
+        deleteKey(server)
+        end(server, removeState: true, after: after)
+    }
+
+    /// Another saved server became the current one: this server's node ends (its keys stay for a switch back), after
+    /// `after` (Push.unregister) went out over it, at most 5 s. Nothing ends when the server is current again by then.
+    static func leave(_ server: MeshServer, after: Task<Void, Never>? = nil) {
+        end(server, removeState: false, after: after)
+    }
+
+    /// Ends the node when it is this server's (another server's node keeps running) and, `removeState`, deletes its
+    /// state folder.
+    private static func end(_ server: MeshServer, removeState: Bool, after: Task<Void, Never>?) {
         let end = {
-            lock.withLock { running = nil; runningFor = nil }
+            let was = lock.withLock { () -> Bool in
+                guard runningFor == server, running != nil else { return false }
+                running = nil; runningFor = nil; failingSince = nil
+                return true
+            }
             queue.async {
-                MobileStop()
-                try? FileManager.default.removeItem(at: stateDir(server))
+                // A start of this server's node that was under way has finished by now (same queue).
+                let now = lock.withLock { () -> Bool in
+                    guard runningFor == server, running != nil else { return false }
+                    running = nil; runningFor = nil; failingSince = nil
+                    return true
+                }
+                if was || now { MobileStop() }
+                if removeState { try? FileManager.default.removeItem(at: stateDir(server)) }
             }
         }
         guard let after else { return end() }
-        let gen = lock.withLock { forgetting += 1; return forgetting }
         Task {
             _ = await withTaskGroup(of: Void.self) { g in
                 g.addTask { await after.value }
@@ -235,11 +363,15 @@ enum MeshNet {
                 await g.next()
                 g.cancelAll()
             }
-            // A pairing since then (a new node) is not ended by the old unpair.
-            if lock.withLock({ forgetting == gen }) && UserDefaults.standard.data(forKey: "mesh") == nil { end() }
+            // The person switched back to this server meanwhile (or joined it again): its node stays.
+            if currentServer() != server || (removeState && !Servers.all.contains { $0.id == server.serverId }) { end() }
         }
     }
-    nonisolated(unsafe) private static var forgetting = 0
+
+    /// The server on the Taskdesk network the app is on now (nil: a Tailscale pairing, or none).
+    private static func currentServer() -> MeshServer? {
+        UserDefaults.standard.data(forKey: "mesh").flatMap { try? JSONDecoder().decode(MeshServer.self, from: $0) }
+    }
 
     /// One state folder per server, in Application Support (not backed up: a restored phone pairs again).
     static func stateDir(_ server: MeshServer) -> URL {
@@ -264,26 +396,36 @@ enum MeshNet {
         return model.hasPrefix("iPad") ? "ipad" : "iphone"
     }()
 
-    // The join key until the first start: the Keychain, this device only.
+    // The join key until the first start: the Keychain, this device only, one per server (account = its id;
+    // older builds kept one item without an account, `adoptLegacyKey`).
     private static let keyService = "dev.taskdesk.mesh.joinkey"
 
-    static func saveKey(_ key: String) {
-        deleteKey()
+    static func saveKey(_ key: String, for server: MeshServer) {
+        deleteKey(server)
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: keyService,
+                                kSecAttrAccount as String: server.serverId,
                                 kSecValueData as String: Data(key.utf8),
                                 kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
         SecItemAdd(q as CFDictionary, nil)
     }
 
-    private static func readKey() -> String? {
+    private static func readKey(_ server: MeshServer) -> String? {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: keyService,
+                                kSecAttrAccount as String: server.serverId,
                                 kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
         var out: AnyObject?
         guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
         return String(data: d, encoding: .utf8)
     }
 
-    private static func deleteKey() {
-        SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: keyService] as CFDictionary)
+    private static func deleteKey(_ server: MeshServer) {
+        SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: keyService,
+                       kSecAttrAccount as String: server.serverId] as CFDictionary)
+    }
+
+    /// Servers.migrate: the join key of older builds (one item without an account) becomes this server's.
+    static func adoptLegacyKey(for server: MeshServer) {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: keyService]
+        SecItemUpdate(q as CFDictionary, [kSecAttrAccount as String: server.serverId] as CFDictionary)
     }
 }

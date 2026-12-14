@@ -11,7 +11,9 @@
 //     Contents/Resources/app/                      our electron/ files, the icons, taskdesk-net, taskdesk-fn and
 //                                                    taskdesk-allow (the drag helper next to System Settings)
 //     Contents/Resources/service/                  the service: server, web UI, kit, node_modules, Node
-//                                                    (bin/taskdesk-guard, bin/taskdesk-logins: the Touch ID helpers)
+//                                                    (bin/taskdesk-guard and bin/TaskdeskLogins.app: the Touch ID
+//                                                    helpers; the logins one is a bundle so mac-sign.mjs can give it
+//                                                    its provisioning profile and keychain group)
 //
 // Electron's build for the arch comes from GitHub releases, checked against Electron's own checksums.json. Universal:
 // both are merged file by file: the same file stays, two Mach-O files become one with lipo, a file only one of them has
@@ -42,6 +44,11 @@ export function hostArch(procArch = process.arch) {
 }
 /** The oldest macOS the app runs on (Electron's own minimum). */
 export const MIN_MACOS = '12.0';
+/**
+ * The disk image's format: ULMO (LZMA, macOS 10.15+). About 37 % smaller than UDZO (zlib, hdiutil's level 1): the
+ * arm64 image went from about 224 MB to about 140 MB. Mounting takes a few seconds longer.
+ */
+export const DMG_FORMAT = 'ULMO';
 
 /** Mach-O (thin or fat, either byte order) by its first four bytes. Pure. */
 export function isMachO(head) {
@@ -92,10 +99,13 @@ export function helperId(helperApp, appId = APP_ID) {
 
 /**
  * plutil edits of the app's Info.plist: [[key, type, value]] for `plutil -replace key -<type> value`. The bundle
- * names, id and version (Squirrel.Mac compares CFBundleShortVersionString), taskdesk:// links (join codes, main.cjs
- * open-url), the texts macOS shows for the microphone (dictation) and Apple Events (Chrome and window tiling), and
- * the minimum macOS. Pure.
+ * names, id and version (Squirrel.Mac compares CFBundleShortVersionString), taskdesk:// links (invite links, main.cjs
+ * open-url), the texts macOS shows for the microphone (dictation), Apple Events (Chrome and window tiling) and the
+ * local network (#1283), and the minimum macOS. Pure.
  */
+/** The local network alert's reason (Info.plist NSLocalNetworkUsageDescription). */
+export const LOCAL_NETWORK_TEXT = 'Taskdesk connects this computer to your Taskdesk server. Allow it when that server is on your local network (at home or in the office); a server on the internet works without it.';
+
 export function infoPlistEdits(version) {
   return [
     ['CFBundleExecutable', 'string', 'Taskdesk'],
@@ -110,6 +120,9 @@ export function infoPlistEdits(version) {
     ['CFBundleURLTypes', 'json', JSON.stringify([{ CFBundleURLName: 'Taskdesk', CFBundleURLSchemes: ['taskdesk'] }])],
     ['NSMicrophoneUsageDescription', 'string', 'Taskdesk turns what you say into text when you hold fn (dictation).'],
     ['NSAppleEventsUsageDescription', 'string', 'Taskdesk opens links in Google Chrome and puts its window next to Chrome.'],
+    // macOS 15+ asks "Allow Taskdesk to find devices on local networks?" (#1283); without this text the alert gives no
+    // reason. Taskdesk itself only needs the local network for a server on it (the rest goes to loopback or out).
+    ['NSLocalNetworkUsageDescription', 'string', LOCAL_NETWORK_TEXT],
     ['NSHumanReadableCopyright', 'string', 'MIT License, Taskdesk contributors'],
   ];
 }
@@ -200,7 +213,32 @@ function lipoJoin(parts, out) {
 }
 
 /** A Swift helper of native/ for the arches of `cpus`; false when swiftc is missing (Xcode's command line tools). */
-function swiftBuild(src, out, cpus, log) {
+/** The website logins helper as a small app bundle (docs/logins.md, "Bound to the signed helper"): only a bundle carries
+ *  the provisioning profile that grants its keychain group (scripts/mac-sign.mjs puts it in and signs it). */
+export const LOGINS_BUNDLE = 'TaskdeskLogins.app';
+export const LOGINS_ID = 'dev.taskdesk.app.logins';
+export function loginsInfoPlist(version) {
+  const v = String(version).replace(/[^0-9A-Za-z.+-]/g, '');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>${LOGINS_ID}</string>
+  <key>CFBundleName</key><string>Taskdesk Logins</string>
+  <key>CFBundleExecutable</key><string>taskdesk-logins</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${v}</string>
+  <key>CFBundleVersion</key><string>${v}</string>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>LSUIElement</key><true/>
+</dict>
+</plist>
+`;
+}
+
+/** `optional`: a helper that needs a newer SDK than the build machine may have (the Apple speech helper needs the
+ *  macOS 26 SDK); a failed build only leaves it out. */
+function swiftBuild(src, out, cpus, log, { optional = false } = {}) {
   if (spawnSync('swiftc', ['--version'], { stdio: 'ignore' }).status !== 0) {
     log(`No swiftc: ${path.basename(out)} is not in this build.`);
     return false;
@@ -211,6 +249,10 @@ function swiftBuild(src, out, cpus, log) {
     for (const c of cpus) run('swiftc', ['-O', '-target', target[c], src, '-o', path.join(tmp, c)]);
     fs.mkdirSync(path.dirname(out), { recursive: true });
     lipoJoin(cpus.map((c) => path.join(tmp, c)), out);
+  } catch (e) {
+    if (!optional) throw e;
+    log(`${path.basename(out)} is not in this build: ${e.message}`);
+    return false;
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -263,7 +305,7 @@ export async function buildMac({ root, electronDir, outRoot, version, arch = hos
       lipoJoin(cpus.map((c) => path.join(netTmp, c, 'taskdesk-net')), net);
       log(`Built the Taskdesk network helper (taskdesk-net, ${arch}).`);
     } else if (requireNet) throw new Error('No Go here: the Taskdesk network helper needs it (--require-net).');
-    else log('No Go here: this build has no Taskdesk network helper (join codes do not work).');
+    else log('No Go here: this build has no Taskdesk network helper (invite links do not work).');
     swiftBuild(path.join(root, 'native', 'fnkey.swift'), path.join(appDir, 'electron', 'taskdesk-fn'), cpus, log);
     // The drag helper next to System Settings (permissions; electron/allowpanel.cjs).
     swiftBuild(path.join(root, 'native', 'allowpanel.swift'), path.join(appDir, 'electron', 'taskdesk-allow'), cpus, log);
@@ -286,7 +328,12 @@ export async function buildMac({ root, electronDir, outRoot, version, arch = hos
       },
     });
     swiftBuild(path.join(root, 'native', 'macguard.swift'), path.join(service, 'bin', 'taskdesk-guard'), cpus, log);
-    swiftBuild(path.join(root, 'native', 'loginskey.swift'), path.join(service, 'bin', 'taskdesk-logins'), cpus, log);
+    if (swiftBuild(path.join(root, 'native', 'loginskey.swift'), path.join(service, 'bin', LOGINS_BUNDLE, 'Contents', 'MacOS', 'taskdesk-logins'), cpus, log)) {
+      fs.writeFileSync(path.join(service, 'bin', LOGINS_BUNDLE, 'Contents', 'Info.plist'), loginsInfoPlist(version));
+    }
+    // Apple's on-device speech to text (server/speech/apple.ts; electron/localservice.cjs passes its path). Needs the
+    // macOS 26 SDK: a build machine with an older Xcode leaves it out, and the app then has dictation's other engines.
+    swiftBuild(path.join(root, 'native', 'applespeech.swift'), path.join(service, 'bin', 'taskdesk-applespeech'), cpus, log, { optional: true });
 
     // 5. Ad hoc signature: an Apple silicon Mac starts no unsigned code. scripts/mac-sign.mjs signs it for real.
     run('codesign', ['--force', '--deep', '--sign', '-', app]);
@@ -304,7 +351,7 @@ export function dmg(app, file) {
     run('ditto', [app, path.join(stage, 'Taskdesk.app')]);
     fs.symlinkSync('/Applications', path.join(stage, 'Applications'));
     fs.rmSync(file, { force: true });
-    run('hdiutil', ['create', '-volname', 'Taskdesk', '-srcfolder', stage, '-ov', '-format', 'UDZO', file]);
+    run('hdiutil', ['create', '-volname', 'Taskdesk', '-srcfolder', stage, '-ov', '-format', DMG_FORMAT, file]);
   } finally {
     fs.rmSync(stage, { recursive: true, force: true });
   }

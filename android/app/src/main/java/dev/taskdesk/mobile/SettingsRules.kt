@@ -107,22 +107,22 @@ object SettingsRules {
         val ready: Boolean get() = providers.any { it.ready }
     }
 
-    /** The order of the sections (web/vendors.ts `vendorOrder`): no provider comes first by itself. Sections with
-     *  something ready to use first, then the rest, each part by name. Empty sections are left out by the caller. */
+    /** The order of the sections (web/vendors.ts `vendorOrder`): Claude always first (ready or not), then sections
+     *  with something ready to use, then the rest, each part by name. Empty sections are left out by the caller. */
     fun <S> vendorOrder(sections: List<S>, label: (S) -> String, ready: (S) -> Boolean): List<S> =
         // The same name key as web/vendors.ts `nameKey`: lower case, no spaces ("OpenAI" before "Open source").
-        sections.sortedWith(compareBy<S> { if (ready(it)) 0 else 1 }.thenBy { label(it).lowercase().filterNot { c -> c.isWhitespace() } })
+        sections.sortedWith(compareBy<S> { if (label(it) == "Claude") 0 else if (ready(it)) 1 else 2 }.thenBy { label(it).lowercase().filterNot { c -> c.isWhitespace() } })
 
     /** The text a list shows while no AI provider is set up (web/vendors.ts `NO_PROVIDER`): every provider named, none first. */
     const val NO_PROVIDER = "No AI provider yet. Add one: Claude, Google Antigravity, OpenAI Codex, OpenRouter, Ollama, LM Studio or any endpoint."
 
-    /** One section of Settings › Usage: the Claude accounts or a vendor of providers, all as equals. */
+    /** One section of Settings › AI providers: the Claude accounts or a vendor of providers, all as equals. */
     sealed class UsageSection(val key: String, val label: String, val ready: Boolean) {
         class Claude(val accounts: List<AccountUsage>, ready: Boolean) : UsageSection("claude", "Claude", ready)
         class Vendor(val vendor: VendorSection) : UsageSection(vendor.id, vendor.label, vendor.ready)
     }
 
-    /** The sections of Settings › Usage in `vendorOrder`; Claude only when it has accounts to show. */
+    /** The sections of Settings › AI providers in `vendorOrder`; Claude only when it has accounts to show. */
     fun usageSections(shown: List<AccountUsage>, providers: List<ProviderUsage>, now: Double = System.currentTimeMillis().toDouble()): List<UsageSection> {
         val all = byVendor(providers).map { UsageSection.Vendor(it) } +
             (if (shown.isNotEmpty()) listOf(UsageSection.Claude(shown, shown.any { it.effectiveState(now) == "ok" })) else emptyList())

@@ -73,13 +73,13 @@ internal fun counts(v: PwVault): String = listOfNotNull(
 ).joinToString(" · ")
 
 /**
- * Settings › Protected › Passwords: the person's Taskdesk vaults (docs/passwords.md). A tap opens one (its own page),
+ * Settings › Passwords and keys: the person's Taskdesk vaults (docs/passwords.md). A tap opens one (its own page),
  * and the last row turns Taskdesk on as this phone's password service for other apps and browsers.
  */
 internal fun LazyListScope.passwordsSection(list: PwList?, onOpen: (String) -> Unit) {
     if (list == null || !list.available) return
-    item { Head(tr("Passwords")) }
-    if (list.vaults.isEmpty()) item { Foot(tr("No Taskdesk vaults yet. Make one in Settings › Passwords in the app on your computer.")) }
+    item { Head(tr(dev.taskdesk.mobile.SettingsTree.Passwords.VAULTS)) }
+    if (list.vaults.isEmpty()) item { Foot(tr("No Taskdesk vaults yet. Make one in Settings › Passwords and keys.")) }
     list.vaults.forEach { v ->
         item(key = "pw-" + v.slug) {
             val p = LocalPalette.current
@@ -92,7 +92,8 @@ internal fun LazyListScope.passwordsSection(list: PwList?, onOpen: (String) -> U
             }
         }
     }
-    item { FillServiceRow() }
+    // Secrets (docs/secrets.md): keys for programs live on the web page; their approvals come here.
+    item { Foot(tr("Keys and tokens for agents, connectors and models are on Settings › Passwords and keys › Keys in Taskdesk on your computer or the web. Keys that ask you are approved here.")) }
 }
 
 private fun autofillOn(ctx: Context): Boolean = runCatching { ctx.getSystemService(AutofillManager::class.java)?.hasEnabledAutofillServices() == true }.getOrDefault(false)
@@ -109,14 +110,13 @@ private fun openFillSettings(ctx: Context, credentials: Boolean) {
 }
 
 @Composable
-private fun FillServiceRow() {
+internal fun FillServiceRow() {
     val ctx = LocalContext.current
     val p = LocalPalette.current
     var auto by remember { mutableStateOf(autofillOn(ctx)) }
     var cred by remember { mutableStateOf(credentialsOn(ctx)) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { auto = autofillOn(ctx); cred = credentialsOn(ctx) }
     Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(tr("Fill in other apps"), fontWeight = FontWeight.SemiBold)
         Text(
             when {
                 !Passwords.usable() -> tr("Set up website logins above first: the vaults open with this phone's own key.")
@@ -146,6 +146,13 @@ fun PasswordVaultScreen(vm: VaultModel, slug: String, onBack: () -> Unit) {
     // The editor: an item to change, or NEW for a new login.
     var editing by remember { mutableStateOf<PwItem?>(null) }
     var deleting by remember { mutableStateOf<PwItem?>(null) }
+    // The vault's archive instead of its items (the web's "Archive (n)" / "Back to the items").
+    val archives by Passwords.archive.collectAsState()
+    var archive by remember { mutableStateOf(false) }
+    var archived by remember { mutableStateOf<PwItem?>(null) }
+    var forGood by remember { mutableStateOf<PwItem?>(null) }
+    var renaming by remember { mutableStateOf<String?>(null) }
+    var dropVault by remember { mutableStateOf(false) }
     val p = LocalPalette.current
     DisposableEffect(slug) { onDispose { Passwords.lock() } }
     // Leaving the app closes the vault too.
@@ -153,7 +160,8 @@ fun PasswordVaultScreen(vm: VaultModel, slug: String, onBack: () -> Unit) {
     val v = list?.vaults?.firstOrNull { it.slug == slug }
     if (v == null) { Page(tr("Passwords"), onBack) { item { Foot(tr("This vault is gone.")) } }; return }
     val unlocked = slug in open && Passwords.key(slug) != null
-    val items = all[slug]?.items.orEmpty()
+    val inArchive = archives[slug].orEmpty()
+    val items = if (archive) inArchive else all[slug]?.items.orEmpty()
     val q = query.trim().lowercase()
     val hits = if (q.isEmpty()) items else items.filter { i -> i.title.lowercase().contains(q) || i.hosts.any { it.contains(q) } || (i.user ?: "").lowercase().contains(q) || (i.folder ?: "").lowercase().contains(q) }
     Page(v.name, onBack) {
@@ -175,21 +183,33 @@ fun PasswordVaultScreen(vm: VaultModel, slug: String, onBack: () -> Unit) {
                         if (busy == "pwlevel:" + slug) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Text(tr("Level"))
                     }
                 }
+                // The vault itself, as on the web's vault page: Rename and Delete vault.
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(onClick = { renaming = v.name }, enabled = busy == null) {
+                        if (busy == "pwrename:" + slug) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Text(tr("Rename"))
+                    }
+                    OutlinedButton(onClick = { dropVault = true }, enabled = busy == null) {
+                        if (busy == "pwdropvault:" + slug) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Text(tr("Delete vault"), color = p.danger)
+                    }
+                }
+                if (inArchive.isNotEmpty() || archive) TextButton(onClick = { archive = !archive; query = "" }) {
+                    Text(if (archive) tr("Back to the items") else tr("Archive ({n})", "n" to inArchive.size))
+                }
             }
         }
         item {
             OutlinedTextField(query, { query = it }, singleLine = true, label = { Text(tr("Search")) }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
         }
-        if (hits.isEmpty()) item { Foot(if (items.isEmpty()) tr("Nothing in this vault yet.") else tr("No match.")) }
+        if (hits.isEmpty()) item { Foot(if (items.isNotEmpty()) tr("No match.") else if (archive) tr("The archive is empty.") else tr("Nothing in this vault yet.")) }
         hits.forEach { i ->
             item(key = "pwi-" + i.id) {
-                Row(Modifier.fillMaxWidth().clickable { shown = i }.padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().clickable { if (archive) archived = i else shown = i }.padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(i.title, maxLines = 1)
                         i.user?.takeIf { it.isNotEmpty() && i.kind == "login" }?.let { Text(it, style = MaterialTheme.typography.bodyMedium, maxLines = 1) }
                         Text(subtitle(i), style = MaterialTheme.typography.bodySmall, color = p.inkFaint, maxLines = 1)
                     }
-                    if ("otp" in i.has) RowCode(v.slug, i, unlocked)
+                    if ("otp" in i.has && !archive) RowCode(v.slug, i, unlocked)
                 }
             }
         }
@@ -207,9 +227,49 @@ fun PasswordVaultScreen(vm: VaultModel, slug: String, onBack: () -> Unit) {
         AlertDialog(
             onDismissRequest = { deleting = null },
             title = { Text(tr("Delete {name}?", "name" to i.title.ifEmpty { tr("this item") })) },
-            text = { Text(tr("It goes to the vault's archive; you can bring it back in Settings › Passwords.")) },
+            text = { Text(tr("It goes to the vault's archive; you can bring it back in Settings › Passwords and keys.")) },
             confirmButton = { TextButton(onClick = { deleting = null; vm.deletePassword(v, i) }) { Text(tr("Delete"), color = p.danger) } },
             dismissButton = { TextButton(onClick = { deleting = null }) { Text(tr("Cancel")) } },
+        )
+    }
+    // An archived item: Restore, or Delete for good (asked again, then the fingerprint, face or screen lock).
+    archived?.let { i ->
+        AlertDialog(
+            onDismissRequest = { archived = null },
+            title = { Text(i.title.ifEmpty { tr("this item") }) },
+            text = { Text(subtitle(i)) },
+            confirmButton = { TextButton(onClick = { archived = null; vm.restorePassword(v, i) }) { Text(tr("Restore")) } },
+            dismissButton = { TextButton(onClick = { archived = null; forGood = i }) { Text(tr("Delete for good"), color = p.danger) } },
+        )
+    }
+    forGood?.let { i ->
+        AlertDialog(
+            onDismissRequest = { forGood = null },
+            title = { Text(tr("Delete {name} for good? This cannot be undone.", "name" to i.title.ifEmpty { tr("this item") })) },
+            confirmButton = { TextButton(onClick = { forGood = null; vm.deletePasswordForGood(v, i) }) { Text(tr("Delete for good"), color = p.danger) } },
+            dismissButton = { TextButton(onClick = { forGood = null }) { Text(tr("Cancel")) } },
+        )
+    }
+    renaming?.let { name ->
+        AlertDialog(
+            onDismissRequest = { renaming = null },
+            title = { Text(tr("Rename")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(name, { renaming = it }, singleLine = true, label = { Text(tr("New vault name")) }, modifier = Modifier.fillMaxWidth())
+                    Text(tr("Agents and your phone keep using it under its id {id}.", "id" to v.slug), style = MaterialTheme.typography.bodySmall, color = p.inkFaint)
+                }
+            },
+            confirmButton = { TextButton(onClick = { renaming = null; vm.renamePasswordVault(v, name) }, enabled = name.isNotBlank() && name.trim() != v.name) { Text(tr("Rename")) } },
+            dismissButton = { TextButton(onClick = { renaming = null }) { Text(tr("Cancel")) } },
+        )
+    }
+    if (dropVault) {
+        AlertDialog(
+            onDismissRequest = { dropVault = false },
+            title = { Text(tr("Delete {name} and every item in it? This cannot be undone.", "name" to v.name)) },
+            confirmButton = { TextButton(onClick = { dropVault = false; vm.deletePasswordVault(v) { onBack() } }) { Text(tr("Delete vault"), color = p.danger) } },
+            dismissButton = { TextButton(onClick = { dropVault = false }) { Text(tr("Cancel")) } },
         )
     }
     level?.let { cur -> LevelDialog(v, cur, onDismiss = { level = null }) { to -> level = null; if (to != v.level) vm.setPasswordLevel(v, to) } }

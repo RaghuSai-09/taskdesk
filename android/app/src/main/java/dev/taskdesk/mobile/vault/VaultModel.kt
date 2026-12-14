@@ -42,7 +42,7 @@ sealed class Pending(val id: String, val taskId: String?) {
     }
     val title: String get() = when (this) {
         is Mac -> tr("Your computer?")
-        is Login -> when (g.kind) { "change" -> tr("Change in 1Password?"); "card" -> tr("Pay on {sites}?", "sites" to g.sites.joinToString(", ")); else -> tr("Login for {sites}?", "sites" to g.sites.joinToString(", ")) }
+        is Login -> when (g.kind) { "change" -> tr("Change in 1Password?"); "card" -> tr("Pay on {sites}?", "sites" to g.sites.joinToString(", ")); "secret" -> tr("Use {sites}?", "sites" to g.sites.joinToString(", ")); else -> tr("Login for {sites}?", "sites" to g.sites.joinToString(", ")) }
         is Connector -> tr("Protected account?")
         is Sms -> tr("SMS code for {site}?", "site" to r.site)
     }
@@ -76,6 +76,11 @@ class VaultModel(private val app: Application, private val scope: CoroutineScope
     private var triedAdd = false
 
     private val api: Api? get() = pairing.value?.let(::Api)
+
+    /** A plain call of the Settings pages on this model (Your computer, Passwords and keys): the same routes as the web
+     *  (/api/settings/personal, /api/chromebridge, /api/import-computer, /api/passwords). */
+    suspend fun raw(path: String, method: String = "GET", body: Map<String, Any?>? = null, long: Boolean = false): String =
+        (api ?: throw IllegalStateException(tr("Not connected"))).call(path, method, body, long)
 
     /** The Mac guard key's public half, when this phone has one (to tell whether the computer's paired phone is this one). */
     val myGuardKey = MutableStateFlow(GuardKey.existingPublicKey())
@@ -137,8 +142,9 @@ class VaultModel(private val app: Application, private val scope: CoroutineScope
             // Only the paired phone can sign a grant the computer takes: others would only see it fail.
             p.mac?.takeIf(::pairedHere)?.grants.orEmpty().filter { it.state == "pending" }.forEach { add(Pending.Mac(it)) }
             p.logins?.let { l -> l.grants.filter { it.state == "pending" }.forEach { add(Pending.Login(it, l)) } }
-            // A connector's sign-in lives on the phone that added it: another phone of the person could only fail.
-            p.grants.filter { g -> g.state == "pending" && p.accounts.any { it.id == g.account && hasSignIn(it) } }
+            // A connector's sign-in lives on the phone that added it: another phone of the person could only fail. One
+            // whose key or sign-in is on the server (level "Asks you") any of the person's phones approves.
+            p.grants.filter { g -> g.state == "pending" && p.accounts.any { it.id == g.account && (it.isServerConnector || hasSignIn(it)) } }
                 .forEach { add(Pending.Connector(it, p)) }
             p.sms.filter { it.state == "pending" }.forEach { add(Pending.Sms(it)) }
         }
@@ -218,35 +224,6 @@ class VaultModel(private val app: Application, private val scope: CoroutineScope
 
     // Protected connectors
 
-    /** Sign in once at the provider; the refresh token stays here (behind the approval), Taskdesk gets provider + address. */
-    fun addAccount(p: VaultProvider, write: Boolean, label: String) {
-        val a = api ?: return
-        busy.value = p.id
-        scope.launch {
-            try {
-                val verifier = OAuth.verifier()
-                val scope = p.signIn?.get(if (write) "write" else "read") ?: p.signInScope
-                val code = OAuth.authorize(app, p, scope, verifier)
-                val t = OAuth.token(p, mapOf("grant_type" to "authorization_code", "code" to code, "redirect_uri" to p.redirectUri, "code_verifier" to verifier, "scope" to scope))
-                // A read-only account must stay read-only: the provider may hand out what the account granted before.
-                if (!write && !OAuth.onlyReads(p.id, t.scope)) throw IllegalStateException(OAuth.moreThanRead(p))
-                val refresh = t.refresh_token ?: throw IllegalStateException(tr("The provider gave no lasting sign-in (refresh token)."))
-                val email = t.email ?: throw IllegalStateException(tr("The provider did not say which address this is."))
-                val acc = json.decodeFromString(Added.serializer(), a.call("/api/vault/accounts", "POST", mapOf("provider" to p.id, "email" to email, "write" to write, "label" to label), long = true)).account
-                Auth.confirm(tr("Keep the sign-in on this phone"), tr("{name}: tasks ask here before they use it", "name" to (acc.connector ?: acc.email)))
-                SecretStore.save(app, acc.secretName, refresh)
-                note.value = Note(true, tr("{name} is ready. Tasks ask here before they use it.", "name" to (acc.connector ?: acc.email)))
-            } catch (_: Cancelled) {
-                note.value = Note(false, tr("Not kept on this phone: remove the account and add it again."))
-            } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
-            } catch (e: Exception) {
-                note.value = Note(false, e.message ?: tr("Failed."))
-            } finally { busy.value = null }
-            load()
-        }
-    }
-
-    @kotlinx.serialization.Serializable private data class Added(val account: VaultAccount)
 
     fun removeAccount(acc: VaultAccount) {
         val a = api ?: return
@@ -263,6 +240,21 @@ class VaultModel(private val app: Application, private val scope: CoroutineScope
 
     fun pairedHere(g: VaultMac) = g.paired && g.phone != null && g.phone == myGuardKey.value
     val loginsKeyToAdd: String? get() = pairedLoginsKey
+
+    /** The guard's computer's platform (/api/vault's `mac`, else /api/mac `macs`; older servers: a Mac). */
+    val computerPlatform: String get() {
+        page.value?.mac?.platform?.let { return it }
+        val list = mac.value?.macs.orEmpty()
+        val id = page.value?.mac?.id
+        return (list.firstOrNull { it.id == id } ?: list.firstOrNull())?.platform ?: "mac"
+    }
+    /** How that computer approves (Touch ID, Windows Hello or the desktop app's confirmation), from the logins page. */
+    val computerCheck: String get() {
+        val pl = computerPlatform
+        val l = page.value?.logins
+        val c = l?.computers?.firstOrNull { (it.platform ?: "mac") == pl } ?: l?.mac?.takeIf { (it.platform ?: "mac") == pl }
+        return ComputerCheck.name(pl, c?.presence)
+    }
 
     fun setMacAuto(on: Boolean) {
         val a = api ?: return
@@ -332,7 +324,7 @@ class VaultModel(private val app: Application, private val scope: CoroutineScope
                     if (loginsKey != null) {
                         confirmLogins.value = loginsKey to code
                         note.value = Note(true, tr("Your computer says yes. Confirm the code below."))
-                    } else note.value = Note(true, tr("Computer guard is on, if your computer showed {code} and you clicked Trust. Your computer now asks here before it runs anything for the server.", "code" to code))
+                    } else note.value = Note(true, if (ComputerCheck.hasGuard(computerPlatform)) tr("Computer guard is on, if your computer showed {code} and you clicked Trust. Your computer now asks here before it runs anything for the server.", "code" to code) else tr("Linked, if your computer showed {code} and you clicked Trust.", "code" to code))
                 } else note.value = Note(false, o["error"]?.jsonPrimitive?.contentOrNull ?: tr("The computer did not confirm."))
             } catch (e: Exception) {
                 pairCode.value = null
@@ -364,7 +356,7 @@ class VaultModel(private val app: Application, private val scope: CoroutineScope
         try {
             val text = Signed.macKey(macKey)
             // The signature's own prompt is the approval; the logins key opens right after it (its short window).
-            val signature = GuardKey.sign(text, tr("Approve website logins on your computer too"), code?.let { tr("Your computer (code {code}) approves with its fingerprint too", "code" to it) } ?: tr("Your paired computer approves with its fingerprint too"))
+            val signature = GuardKey.sign(text, tr("Approve website logins on your computer too"), code?.let { tr("Your computer (code {code}) approves too, with {check}", "code" to it, "check" to computerCheck) } ?: tr("Your paired computer approves too, with {check}", "check" to computerCheck))
             val mine = LoginsKey.existing()?.let(Crypto::keyCode)
             val sealed = mutableMapOf<String, Any?>()
             for ((slug, box) in logins.macSeal.orEmpty()) {
@@ -380,7 +372,7 @@ class VaultModel(private val app: Application, private val scope: CoroutineScope
                 keep[slug] = Crypto.seal(token, macKey, SealPurpose.KEEP, logins.person, slug).toMap()
             }
             a.call("/api/vault/logins/mac/approve", "POST", mapOf("publicKey" to macKey, "text" to text, "signature" to signature, "sealed" to sealed, "keep" to keep))
-            note.value = Note(true, tr("Website logins on request can now be approved on your computer too."))
+            note.value = Note(true, tr("Website logins on request can now be approved on your computer too, with {check}.", "check" to computerCheck))
         } catch (_: Cancelled) {
         } catch (e: Exception) {
             note.value = Note(false, e.message ?: tr("Failed."))
@@ -408,9 +400,12 @@ class VaultModel(private val app: Application, private val scope: CoroutineScope
                 if (!ok) runCatching { a.call("/api/vault/logins/mac/remove", "POST", emptyMap()) }
                 note.value = when {
                     ok && (o["queued"] as? JsonPrimitive)?.booleanOrNull == true -> Note(true, tr("Stopped here. Your computer forgets this phone as soon as it is online again."))
-                    ok -> Note(true, if (keep) (if (g.on == true) tr("This phone no longer approves. Your Computer guard stays as it is: requests now ask on the computer.") else tr("This phone no longer approves. Your Computer guard stays as it is: off.")) else tr("Computer guard is off."))
+                    ok -> Note(true, if (keep) (if (!ComputerCheck.hasGuard(computerPlatform)) tr("This phone no longer approves. Requests now ask on the computer, with {check}.", "check" to computerCheck) else if (g.on == true) tr("This phone no longer approves. Your Computer guard stays as it is: requests now ask on the computer.") else tr("This phone no longer approves. Your Computer guard stays as it is: off.")) else tr("Computer guard is off."))
                     signed == null -> Note(true, tr("Stopped here."))
-                    else -> Note(false, tr("Stopped here, but your computer did not take it ({error}). On the computer: Taskdesk ⇧D › Computer guard › Forget the phone. Turning it on again here also replaces it.", "error" to (o["error"]?.jsonPrimitive?.contentOrNull ?: tr("no answer"))))
+                    else -> {
+                        val why = o["error"]?.jsonPrimitive?.contentOrNull ?: tr("no answer")
+                        Note(false, if (ComputerCheck.hasGuard(computerPlatform)) tr("Stopped here, but your computer did not take it ({error}). On the computer: Taskdesk ⇧D › Computer guard › Forget the phone. Turning it on again here also replaces it.", "error" to why) else tr("Stopped here, but your computer did not take it ({error}). Linking this phone again replaces it.", "error" to why))
+                    }
                 }
             } catch (_: Cancelled) {
             } catch (e: Exception) {
@@ -567,6 +562,76 @@ class VaultModel(private val app: Application, private val scope: CoroutineScope
         }
     }
 
+    /** A vault's new name (POST /api/passwords/rename, as the web's Rename): its slug stays, so agents and autofill keep using it. */
+    fun renamePasswordVault(v: PwVault, name: String) {
+        val a = api ?: return
+        val n = name.trim()
+        if (busy.value != null || n.isEmpty() || n == v.name) return
+        busy.value = "pwrename:" + v.slug
+        scope.launch {
+            try {
+                a.call("/api/passwords/rename", "POST", mapOf("slug" to v.slug, "name" to n))
+                runCatching { Passwords.refresh(app, a) }
+                note.value = Note(true, tr("{old} is now {name}.", "old" to v.name, "name" to n))
+            } catch (e: Exception) { note.value = Note(false, e.message ?: tr("Failed.")) }
+            finally { busy.value = null }
+        }
+    }
+
+    /**
+     * Deletes a vault with every item in it (POST /api/passwords/delete-vault), after the person's fingerprint, face or
+     * screen lock: it cannot be undone. `done()` once it is gone (the page goes back to the list).
+     */
+    fun deletePasswordVault(v: PwVault, done: () -> Unit) {
+        val a = api ?: return
+        if (busy.value != null) return
+        busy.value = "pwdropvault:" + v.slug
+        scope.launch {
+            try {
+                Auth.confirm(tr("Delete {name} and every item in it", "name" to v.name), tr("Taskdesk passwords on this phone"))
+                a.call("/api/passwords/delete-vault", "POST", mapOf("slug" to v.slug))
+                Passwords.lock()
+                runCatching { Passwords.refresh(app, a) }
+                note.value = Note(true, tr("{name} deleted.", "name" to v.name))
+                done()
+            } catch (_: Cancelled) {
+            } catch (e: Exception) { note.value = Note(false, e.message ?: tr("Failed.")) }
+            finally { busy.value = null }
+        }
+    }
+
+    /** Archive: brings an item back into its vault. */
+    fun restorePassword(v: PwVault, item: PwItem) {
+        val a = api ?: return
+        if (busy.value != null) return
+        busy.value = "pwrestore:" + v.slug
+        scope.launch {
+            try {
+                a.call("/api/vault/passwords/restore", "POST", mapOf("vault" to v.slug, "id" to item.id))
+                runCatching { Passwords.refresh(app, a) }
+                note.value = Note(true, tr("{name} is back.", "name" to item.title.ifEmpty { tr("The item") }))
+            } catch (e: Exception) { note.value = Note(false, e.message ?: tr("Failed.")) }
+            finally { busy.value = null }
+        }
+    }
+
+    /** Archive: deletes an item for good (`archive: false`), after the person's fingerprint, face or screen lock. */
+    fun deletePasswordForGood(v: PwVault, item: PwItem) {
+        val a = api ?: return
+        if (busy.value != null) return
+        busy.value = "pwdrop:" + v.slug
+        scope.launch {
+            try {
+                Auth.confirm(tr("Delete {name} for good", "name" to item.title.ifEmpty { tr("this item") }), tr("Taskdesk passwords on this phone"))
+                a.call("/api/vault/passwords/delete", "POST", mapOf("vault" to v.slug, "id" to item.id, "archive" to false))
+                runCatching { Passwords.refresh(app, a) }
+                note.value = Note(true, tr("{name} deleted.", "name" to item.title.ifEmpty { tr("The item") }))
+            } catch (_: Cancelled) {
+            } catch (e: Exception) { note.value = Note(false, e.message ?: tr("Failed.")) }
+            finally { busy.value = null }
+        }
+    }
+
     /** A vault's new level (less protection hands the vault's key over once, after the approval). */
     fun setPasswordLevel(v: PwVault, to: String) {
         val a = api ?: return
@@ -581,6 +646,21 @@ class VaultModel(private val app: Application, private val scope: CoroutineScope
             } catch (e: Exception) { note.value = Note(false, e.message ?: tr("Failed.")) }
             finally { busy.value = null }
         }
+    }
+
+    /** Another server is current: what was shown of the last one goes; this one's settings load (ServerFiles moved them). */
+    fun switched() {
+        Passwords.reset()
+        page.value = null
+        mac.value = null
+        error.value = null
+        note.value = null
+        pairCode.value = null
+        confirmLogins.value = null
+        later.value = emptySet()
+        result.value = null
+        front.value = null
+        window.value = prefs.getInt("macWindow", 120).takeIf { w -> Signed.windows.any { it.first == w } } ?: 120
     }
 
     fun forgetAll() {

@@ -1,9 +1,10 @@
-// Subscriptions are equals: Claude, ChatGPT (Codex signed in with a plan) and Google (Antigravity). When the one a task
+// Subscriptions are equals: Claude, ChatGPT (Codex signed in with a plan) and Google (Antigravity), xAI (Grok Build signed in). When the one a task
 // runs on is out of quota (or signed out), the task moves to the next subscription that is ready, in the person's own
-// order or to the one with the most room left (their choice, Settings › Models), and goes back when its own has room
+// order or to the one with the most room left (their choice, Settings › AI providers), and goes back when its own has room
 // again. Pay-per-use providers (OpenRouter, an API key, a custom endpoint) and local models never take over by
 // themselves: only when the person picks them. A limited provider is skipped until its reset (or an hour).
 // Pure, tested in fallback.test.ts.
+import { agentSpec } from './acpagents.ts';
 import type { Kind } from './providers.ts';
 
 /** How the next subscription is picked: the person's own order, or the one with the most room left. */
@@ -19,11 +20,13 @@ export const fallbackOf = (v: unknown): FallbackSettings => {
 
 /**
  * A subscription: a plan paid by the month, not per use. Claude (its accounts), Antigravity (a Google sign-in) and
- * Codex signed in with a ChatGPT plan (no API key, no own endpoint). `hasKey`: the provider has an API key.
+ * Codex signed in with a ChatGPT plan (no API key, no own endpoint), and an ACP agent whose sign-in is a plan (Grok
+ * Build with SuperGrok: its spec has `plan`) when it has no API key. `hasKey`: the provider has an API key.
  */
-export function isSubscription(p: { kind: Kind; baseUrl?: string }, hasKey: boolean): boolean {
+export function isSubscription(p: { kind: Kind; baseUrl?: string; agent?: string }, hasKey: boolean): boolean {
   if (p.kind === 'claude' || p.kind === 'antigravity') return true;
   if (p.kind === 'codex') return !hasKey && !p.baseUrl;
+  if (p.kind === 'acp') return !hasKey && !!agentSpec(p.agent)?.plan;
   return false;
 }
 
@@ -41,20 +44,19 @@ export function orderSubscriptions<T extends { id: string; name: string }>(subs:
   return [...subs].sort((a, b) => rank(a) - rank(b) || key(a.name).localeCompare(key(b.name)));
 }
 
-/** Room left of a plan in percent (100 minus its fullest window that has not reset yet); null when unknown. */
-export function roomOf(windows: { pct: number; resetsAt?: number | null }[] | null | undefined, now = Date.now()): number | null {
-  const live = (windows ?? []).filter((w) => typeof w.pct === 'number' && !(w.resetsAt && w.resetsAt <= now));
-  if (!live.length) return windows?.length ? 100 : null;
-  return Math.max(0, 100 - Math.max(...live.map((w) => w.pct)));
-}
-
-/** Most room first; unknown room after the known ones; ties keep the given order. */
-export function byRoom(ids: string[], room: (id: string) => number | null): string[] {
-  const r = (id: string) => room(id) ?? -1;
-  return ids.map((id, i) => ({ id, i })).sort((a, b) => r(b.id) - r(a.id) || a.i - b.i).map((x) => x.id);
-}
+// Room left and the "most room left" order: one rule for the server and the Models page's live order (web/suborder.ts).
+export { byRoom, roomOf } from '../web/suborder.ts';
 
 export type Candidate = { id: string; ready: boolean };
+
+/**
+ * Like Claude's accounts: a task whose Codex or Antigravity account is out moves to the next account of the same kind
+ * first (in the given order), then to the other subscriptions. `kind`: the kind of the provider it leaves.
+ */
+export function sameKindFirst<T extends { kind: string }>(subs: T[], kind: string | undefined): T[] {
+  if (!kind) return subs;
+  return [...subs.filter((p) => p.kind === kind), ...subs.filter((p) => p.kind !== kind)];
+}
 
 /** The subscriptions a limited task may move to, in the given order: ready, not `from`, not limited. */
 export function rankFallbacks(from: string, ordered: Candidate[], limited: (id: string) => boolean): string[] {
@@ -75,13 +77,18 @@ export type TierModel = { id: string; label?: string; description?: string; isDe
  */
 export function tierModels(kind: Kind, models: TierModel[]): { strong: string; fast: string } {
   if (kind === 'claude') return { strong: 'opus', fast: 'sonnet' };
-  const list = models.filter((m) => m.id && !/previous|legacy|deprecated/i.test(m.description ?? ''));
+  const all = models.filter((m) => m.id && !/previous|legacy|deprecated/i.test(m.description ?? ''));
+  const nonOrch = all.filter((m) => !/orchestrator/i.test(m.id));
+  const list = nonOrch.length ? nonOrch : all;
   const text = (m: TierModel) => `${m.id} ${m.label ?? ''} ${m.description ?? ''}`;
+  const idLabel = (m: TierModel) => `${m.id} ${m.label ?? ''}`;
   const strong =
     list.find((m) => /most capable|strongest|complex/i.test(m.description ?? '')) ??
-    list.find((m) => /\b(pro|ultra|neon|max)\b/i.test(text(m)) && !/flash|\bmini\b|\blite\b|\bfast\b/i.test(`${m.id} ${m.label ?? ''}`));
+    list.find((m) => /\b(pro|ultra|neon|max)\b/i.test(text(m)) && !/flash|\bmini\b|\blite\b|\bfast\b/i.test(idLabel(m)));
   const def = list.find((m) => m.isDefault);
-  const fast = (def && def.id !== strong?.id ? def : undefined) ?? list.find((m) => /flash|\bmini\b|\blite\b/i.test(`${m.id} ${m.label ?? ''}`) && m.id !== strong?.id);
+  const fast =
+    (def && def.id !== strong?.id ? def : undefined) ??
+    list.find((m) => /flash|\bcarbon\b|\bmini\b|\blite\b|\bhydrogen\b/i.test(idLabel(m)) && m.id !== strong?.id);
   return { strong: strong?.id ?? def?.id ?? '', fast: fast?.id ?? def?.id ?? strong?.id ?? '' };
 }
 
