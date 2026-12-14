@@ -356,7 +356,12 @@ internal fun ProviderSignInBox(api: Api, provider: ProviderUsage, onCancel: (() 
         val tid = terminalId ?: return@LaunchedEffect
         while (true) {
             delay(1000)
-            val s = runCatching { api.providerLoginStatus(provider.id, tid) }.getOrElse { error = it.message; break }
+            val s = try {
+                api.providerLoginStatus(provider.id, tid)
+            } catch (e: Exception) {
+                error = e.message
+                break
+            }
             state = s
             if (s.done) {
                 if (s.ok) {

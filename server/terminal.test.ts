@@ -88,12 +88,13 @@ test('the requester can attach to an account sign-in terminal', async () => {
 });
 
 test('writeTerminal types into a running terminal (a sign-in code from the phone), not into one that ended', async () => {
+  const { until } = await import('./testuntil.ts');
   setTerminalGrace(60_000);
   let id = '';
   const exited = new Promise<number>((resolve) => {
-    id = openTerminal({ cwd: dir, command: 'read -r x; echo "got:$x"', onExit: (code) => resolve(code) });
+    id = openTerminal({ cwd: dir, command: 'echo ready; read -r x; echo "got:$x"', onExit: (code) => resolve(code) });
   });
-  await wait(300);
+  await until('terminal ready', () => /ready/.test(terminalOutput(id)?.output ?? ''), 5_000);
   assert.equal(writeTerminal(id, '4/0AbCd\r'), true);
   await within(exited, 10_000);
   assert.match(terminalOutput(id)?.output ?? '', /got:4\/0AbCd/);

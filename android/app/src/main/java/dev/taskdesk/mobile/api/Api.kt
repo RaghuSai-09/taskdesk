@@ -357,7 +357,7 @@ class Api(private val pairing: Pairing) {
     /** Starts a Codex or Antigravity sign-in without a terminal (POST /api/providers/<id>/login). */
     suspend fun providerLogin(id: String): String {
         val raw = send("/api/providers/${enc(id)}/login", "POST", emptyMap())
-        return JSONObject(raw).optString("terminalId", "")
+        return org.json.JSONObject(raw).optString("terminalId", "")
     }
     /** Polls a terminal-less provider sign-in (GET /api/providers/<id>/login/<terminalId>). */
     suspend fun providerLoginStatus(id: String, terminalId: String): ProviderSignInState =
