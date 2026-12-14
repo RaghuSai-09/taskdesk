@@ -52,6 +52,8 @@ const cloudCreate = require('./cloudcreate.cjs');
 const createFlowMod = require('./createflow.cjs');
 const createdListMod = require('./createdlist.cjs');
 const localService = require('./localservice.cjs');
+const cloudSignIn = require('./cloudsignin.cjs');
+const cloudPage = require('./cloudpage.cjs');
 // L(key, vars): a text of the app's own menus, dialogs and pages in the person's language (i18n.cjs; the page tells it).
 const i18n = require('./i18n.cjs');
 const L = i18n.t;
@@ -910,7 +912,8 @@ function showOffline(state) {
     win.loadURL(ownPage).catch(() => {});
     return;
   }
-  state = { ...state, setupLabel: readSetup() ? L('Back to your server setup') : L('Set up a new server') };
+  // Taskdesk Cloud (hosted) next to "Set up a new server": only on the edge channel (cloudsignin.cjs available).
+  state = { ...state, setupLabel: readSetup() ? L('Back to your server setup') : L('Set up a new server'), cloud: cloudOn() };
   if (showingOffline && win.webContents.getURL().startsWith('data:')) {
     win.webContents.executeJavaScript(`window.tdState && window.tdState(${JSON.stringify(state)})`).catch(() => {});
     return;
@@ -1385,6 +1388,13 @@ function createWindow() {
       else console.log('[setup] ignored a setup action from a page that is not the app’s own');
       return;
     }
+    // Taskdesk Cloud (cloudpage.cjs): the start page's entry and the cloud page's buttons. Only from the app's own page.
+    if (url.startsWith(cloudPage.ACTION_URL)) {
+      e.preventDefault();
+      if (onOwnPage()) cloudAction(cloudPage.actionOf(url));
+      else console.log('[cloud] ignored a cloud action from a page that is not the app’s own');
+      return;
+    }
     if (url.startsWith(connect.RETRY_URL)) {
       e.preventDefault();
       retryNow();
@@ -1445,6 +1455,7 @@ function createWindow() {
     win = null;
     createFlow?.leave(); // the provider token lives only as long as the window
     setupOpen = false; // a new window starts on the server again (the setup being watched goes on)
+    cloudOpen = false; // a Taskdesk Cloud sign-in that waits for the browser stays (its link opens the page again)
     // Windows and Linux: no tray, no Dock, and the hidden dictation overlay holds back window-all-closed, so the app
     // would run on invisibly (#1164). Closing the window quits it there (lifecycle.cjs); the Mac keeps its Dock.
     if (lifecycle.afterMainClosed({ platform: process.platform, quitting: quitting() }) === 'quit') app.quit();
@@ -1968,6 +1979,7 @@ function menu() {
         { type: 'separator' },
         serverMenu(),
         { label: L('Set Up a New Server…'), click: () => openNewServer() },
+        ...taskdeskCloudItems(),
         ...cloudItems(),
         ...(computer ? [{ label: computerLabel(), enabled: false }, ...(computer.grants().size ? [{ label: L('Ask Again for Every Task'), click: () => (computer.forgetGrants(), menu()) }] : [])] : []),
         ...(upd && upd.state() !== 'off' ? [{ type: 'separator' }, { label: updateLabel(), click: () => updateNow() }] : []),
@@ -1998,6 +2010,7 @@ function menu() {
         { type: 'separator' },
         serverMenu(),
         { label: L('Set Up a New Server…'), click: () => openNewServer() },
+        ...taskdeskCloudItems(),
         ...cloudItems(),
       ],
     }]),
@@ -2182,6 +2195,14 @@ async function openProtocol(url) {
   const shareMatch = /^taskdesk:\/\/(?:netshare|share)\/([a-f0-9]{12,32})\/?$/i.exec(url.trim());
   if (shareMatch && URL) {
     openShareWindow(shareMatch[1].toLowerCase());
+    return;
+  }
+  // taskdesk://cloud-signin?code&state: the browser hands Taskdesk Cloud's sign-in back. Used only while this app waits
+  // for exactly that sign-in (cloudsignin.cjs checks the state, one use, 10 min); any other such link changes nothing.
+  if (cloudSignIn.isSignInLink(url)) {
+    if (!cloudFlow?.waiting()) return void console.log('[cloud] ignored a sign-in link: no sign-in is waiting');
+    if (!cloudOpen) openCloud();
+    void cloudFlow.onLink(url);
     return;
   }
   if (!mesh.looksLikeJoin(url)) return;
@@ -2713,6 +2734,95 @@ function leaveWizard() {
   attempt = 0;
   void load();
 }
+
+// Taskdesk Cloud, the hosted version (cloudsignin.cjs, cloudpage.cjs): "Sign in to Taskdesk" in the browser, then the
+// server Taskdesk runs for the person is joined with the invite link the cloud returns, through confirmJoin and
+// joinServer like any invite link. Two gates: only on the edge channel (cloudSignIn.available), and only on the hosted
+// path: the start page's and the wizard's "Taskdesk Cloud (hosted)" and File › Taskdesk Cloud (Hosted)… lead to it; a
+// person who runs their own server never meets it. The device token is sealed with safeStorage (cloud-token.bin).
+let cloudFlow = null;
+let cloudOpen = false;
+const cloudOn = () => cloudSignIn.available(ownChannel.now());
+const cloudStore = cloudSignIn.tokenStore({ file: path.join(app.getPath('userData'), 'cloud-token.bin'), safeStorage });
+let cloudSignedIn = null;
+function renderCloud(view) {
+  // File › Sign Out of Taskdesk Cloud shows while signed in.
+  if (cloudSignedIn !== view.signedIn) {
+    cloudSignedIn = view.signedIn;
+    menu();
+  }
+  if (!win || !cloudOpen) return;
+  // The page updates itself without a reload (Electron runs this once a page that still loads has loaded).
+  const state = cloudPage.pageState(view);
+  win.webContents.executeJavaScript(`window.tdCloud && window.tdCloud(${JSON.stringify(state)})`).catch(() => {});
+}
+function cloudFlowOf() {
+  cloudFlow ??= cloudSignIn.cloudFlow({
+    base: cloudSignIn.cloudBase(),
+    emit: (view) => renderCloud(view),
+    openExternal: (url) => void shell.openExternal(url),
+    store: cloudStore,
+    name: os.hostname().replace(/\.local$/, ''),
+    // The invite link the cloud returned: the person's yes in the same dialog as any invite link, then the join.
+    join: async (code) => {
+      if (!(await confirmJoin(code))) return false;
+      cloudOpen = false;
+      setupOpen = false;
+      cloudFlow?.leave();
+      void joinServer(code);
+      return true;
+    },
+  });
+  return cloudFlow;
+}
+/** The cloud page: File › Taskdesk Cloud (Hosted)…, the start page's and the wizard's entry. Edge only. */
+function openCloud() {
+  if (!win || !cloudOn()) return;
+  clearTimeout(retryTimer);
+  retryTimer = null;
+  stopWatchStart();
+  stopPageWatch();
+  setupOpen = true;
+  showingOffline = false;
+  cloudOpen = true;
+  ownPage = cloudPage.cloudPage(cloudPage.pageState({ step: 'start' }));
+  win.loadURL(ownPage).catch(() => {});
+  cloudFlowOf().start();
+}
+function leaveCloud() {
+  cloudFlow?.leave();
+  cloudOpen = false;
+  setupOpen = false;
+  showingOffline = false;
+  attempt = 0;
+  void load();
+}
+function cloudAction(action) {
+  if (!cloudOn()) return;
+  if (action === 'open') return openCloud();
+  if (!cloudOpen) return;
+  const f = cloudFlowOf();
+  if (action === 'signin') return f.signIn();
+  if (action === 'reopen') return f.reopen();
+  if (action === 'retry') return void f.retry();
+  if (action === 'account') return f.openAccount();
+  if (action === 'signout') return void f.signOut();
+  if (action === 'back') return leaveCloud();
+}
+/** File › Taskdesk Cloud (Hosted)… and, while signed in, its Sign Out. Edge only. */
+function taskdeskCloudItems() {
+  if (!cloudOn()) return [];
+  return [
+    { label: L('Taskdesk Cloud (Hosted)…'), click: () => openCloud() },
+    ...(cloudStore.has() ? [{ label: L('Sign Out of Taskdesk Cloud'), click: () => void cloudFlowOf().signOut() }] : []),
+  ];
+}
+ipcMain.handle('cloud:available', (e) => (fromWizard(e) ? cloudOn() : false));
+ipcMain.handle('cloud:open', (e) => {
+  if (!fromWizard(e)) throw new Error('not allowed');
+  openCloud();
+  return cloudOpen;
+});
 
 // Create my server (docs/deploy.md, "Create it from the desktop app"; cloudcreate.cjs, createflow.cjs): in the tour's
 // wizard the person picks a provider and pastes an API token; the app reads regions, sizes and prices, creates the

@@ -1,0 +1,14 @@
+---
+paths:
+  - "electron/cloudsignin.cjs"
+  - "electron/cloudpage.cjs"
+  - "electron/cloudsignin.test.cjs"
+---
+
+"Sign in to Taskdesk" for Taskdesk Cloud, the hosted version: the desktop app gets onto the server Taskdesk runs for the person without an invite link typed by hand. `electron/cloudsignin.cjs` is the flow (pure apart from injected fetch, openExternal, timers, the token store and join): state and a PKCE verifier (RFC 7636, S256, 32 random bytes each, memory only), the browser at `<cloud>/desktop/connect?state&code_challenge&code_challenge_method=S256` (sign-in and the second factor happen there), the link `taskdesk://cloud-signin?code&state` back (`checkLink`: only the pending sign-in's state, at most 10 min, one use), `POST /api/desktop/token {code, state, code_verifier, name}` for a device token `tdk_…`, kept with Electron's safeStorage in `cloud-token.bin` in the app's user data (`tokenStore`; without a real keyring, Linux `basic_text`, memory only, never plain text), then `GET /api/desktop/server` every 10 s (`decide`: no plan → says so and opens the account page once; preparing, installing, waiting; a `join` invite link → `confirmJoin` + `joinServer` in main.cjs, the same as any invite link; joined from another device; problem). A 401 drops the token and shows Sign in again; Sign out is `POST /api/desktop/signout`. Only the join path (the cloud's `join`): the claim path (`POST /api/desktop/claim` + the setup relay) is not built. The code, the verifier and the token never go into a log, a view or an error.
+
+Two gates. The channel: `available(channel)` is true only on edge; main.cjs asks `ownChannel.now()` (`cloudOn`) for every entry, so stable and beta never show it. The hosted path: it shows only where the person picks Taskdesk Cloud (hosted) instead of a server of their own: the start page's entry below "Set up a new server" (`cloud` in its state, key C, `taskdesk-cloud://open`), the wizard's S1 button (`web/ServerWizard.tsx`, `cloudAvailable`/`openCloud` in preload, IPC `cloud:available`/`cloud:open`, key C) and File › Taskdesk Cloud (Hosted)… (plus Sign Out of Taskdesk Cloud while signed in). `TASKDESK_CLOUD_URL` overrides `https://app.taskdesk.dev` (https, or http on loopback only).
+
+The page is `electron/cloudpage.cjs`: a data: URL like the start page, updated through `window.tdCloud(state)`; `pageState` gives each step's words and buttons (each with a key and a tooltip naming it); its buttons navigate to `taskdesk-cloud://<action>`, which main.cjs takes only from the app's own page (`onOwnPage`). Its words are in `electron/i18n.cjs`. Tests `electron/cloudsignin.test.cjs` (PKCE vector, links, decide, the token store, the whole flow against a local fake cloud, the gates).
+
+See also: `setup-without-ssh`, `create-server`, `desktop-app`.
