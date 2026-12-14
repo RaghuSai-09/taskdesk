@@ -16,13 +16,14 @@ import { PointMenu } from './SessionMenu.tsx';
 
 type Who = 'mine' | 'all';
 
-/** `groups`: how many groups the person has; Groups is offered only with two or more. */
-export function SideSort({ sidebar, onChange, who, onWho, showWho, groups }: { sidebar: Sidebar; onChange: (s: Sidebar) => void; who: Who; onWho: (w: Who) => void; showWho: boolean; groups: number }) {
+/** `groups`: how many groups the person has; Groups is offered only with two or more. `bots`: the Bots view, whose
+ *  tree always follows each Bot's own project and subfolder, so it has no "Sort into" (only Show, on a shared server). */
+export function SideSort({ sidebar, onChange, who, onWho, showWho, groups, bots = false }: { sidebar: Sidebar; onChange: (s: Sidebar) => void; who: Who; onWho: (w: Who) => void; showWho: boolean; groups: number; bots?: boolean }) {
   const tr = useT();
   const [name, setName] = useState('');
   const [editing, setEditing] = useState<SidebarProject | null>(null);
   const sort = sidebar.sort === 'groups' && groups < 2 ? 'list' : sidebar.sort;
-  const active = sort !== 'list' || who === 'all';
+  const active = (!bots && sort !== 'list') || who === 'all';
   const sorts: { id: Sidebar['sort']; label: string; tip: string }[] = [
     { id: 'list', label: tr('One list'), tip: tr('All tasks in one list') },
     ...(groups >= 2 ? [{ id: 'groups' as const, label: tr('Groups'), tip: tr('Personal and your companies, as on the To-dos page') }] : []),
@@ -35,6 +36,7 @@ export function SideSort({ sidebar, onChange, who, onWho, showWho, groups }: { s
   };
   // A pick keeps the menu open (it filters the list behind it, as before); Esc or a click outside closes it.
   const keep = (e: Event) => e.preventDefault();
+  if (bots && !showWho) return null;
   return (
     <div className="side-sort">
       <DropdownMenu>
@@ -55,9 +57,10 @@ export function SideSort({ sidebar, onChange, who, onWho, showWho, groups }: { s
                   </DropdownMenuRadioItem>
                 ))}
               </DropdownMenuRadioGroup>
-              <DropdownMenuSeparator />
+              {!bots && <DropdownMenuSeparator />}
             </>
           )}
+          {!bots && (<>
           <DropdownMenuLabel>{tr("Sort into")}</DropdownMenuLabel>
           <DropdownMenuRadioGroup value={sort} onValueChange={(v) => onChange({ ...sidebar, sort: v as Sidebar['sort'] })}>
             {sorts.map((s) => (
@@ -95,6 +98,7 @@ export function SideSort({ sidebar, onChange, who, onWho, showWho, groups }: { s
               />
             </div>
           )}
+          </>)}
         </DropdownMenuContent>
       </DropdownMenu>
       {editing && (
