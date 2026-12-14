@@ -8,6 +8,7 @@ const http = require('node:http');
 const cs = require('./cloudsignin.cjs');
 const cp = require('./cloudpage.cjs');
 const i18n = require('./i18n.cjs');
+const { until } = require('../server/testuntil.ts');
 
 const TOKEN = `tdk_${'A'.repeat(43)}`;
 const JOIN = 'taskdesk://join?control=https%3A%2F%2Fexample.com&target=taskdesk-x&key=k1';
@@ -365,7 +366,7 @@ test('while the join dialog is open, no second check and no second dialog', asyn
   try {
     h.flow.signIn();
     const signing = h.flow.onLink(cloud.approve(h.opened[0]));
-    while (!answer) await new Promise((r) => setTimeout(r, 5));
+    await until('the join dialog opens', () => answer);
     assert.equal(h.last().step, 'join');
     const polls = cloud.seen.filter((r) => r.url === '/api/desktop/server').length;
     // File › Taskdesk Cloud again, and the page's Retry: nothing new.
