@@ -1455,7 +1455,9 @@ function createWindow() {
     win = null;
     createFlow?.leave(); // the provider token lives only as long as the window
     setupOpen = false; // a new window starts on the server again (the setup being watched goes on)
-    cloudOpen = false; // a Taskdesk Cloud sign-in that waits for the browser stays (its link opens the page again)
+    // Taskdesk Cloud: no polling without its page; a sign-in that waits for the browser stays (its link opens it again).
+    cloudOpen = false;
+    cloudFlow?.pause();
     // Windows and Linux: no tray, no Dock, and the hidden dictation overlay holds back window-all-closed, so the app
     // would run on invisibly (#1164). Closing the window quits it there (lifecycle.cjs); the Mac keeps its Dock.
     if (lifecycle.afterMainClosed({ platform: process.platform, quitting: quitting() }) === 'quit') app.quit();
@@ -2283,6 +2285,7 @@ function keepServiceLoaded() {
 // page with the invite link field, the current address filled in, and a Cancel back to it.
 function changeServer() {
   if (!win) return;
+  closeCloudPage();
   clearTimeout(retryTimer);
   retryTimer = null;
   stopWatchStart();
@@ -2708,6 +2711,7 @@ function wizardPage(url) {
 }
 function openWizard(opts) {
   if (!win) return;
+  closeCloudPage();
   clearTimeout(retryTimer);
   retryTimer = null;
   stopWatchStart();
@@ -2719,6 +2723,7 @@ function openWizard(opts) {
 }
 /** File › Set Up a New Server…, the start page's button, the setup agent's call: where the setup stands. */
 function openNewServer() {
+  closeCloudPage();
   if (createFlow?.creating()) return openWizard({ at: 'create' });
   if (setupModel?.token || readSetup()) {
     if (!setupModel) openSetup(null);
@@ -2762,6 +2767,8 @@ function cloudFlowOf() {
     emit: (view) => renderCloud(view),
     openExternal: (url) => void shell.openExternal(url),
     store: cloudStore,
+    // Polls only while its page shows: a closed window or another page (the wizard, Add Server…) asks nothing.
+    active: () => !!win && cloudOpen,
     name: os.hostname().replace(/\.local$/, ''),
     // The invite link the cloud returned: the person's yes in the same dialog as any invite link, then the join.
     join: async (code) => {
@@ -2776,8 +2783,16 @@ function cloudFlowOf() {
   return cloudFlow;
 }
 /** The cloud page: File › Taskdesk Cloud (Hosted)…, the start page's and the wizard's entry. Edge only. */
+/** Another page takes the window (the wizard, Add Server…): the cloud page's polling and pending sign-in end. */
+function closeCloudPage() {
+  if (!cloudOpen) return;
+  cloudFlow?.leave();
+  cloudOpen = false;
+}
 function openCloud() {
   if (!win || !cloudOn()) return;
+  // From the wizard: a provider API token pasted there goes now, as when the wizard is left.
+  if (createFlow && !createFlow.creating()) createFlow.leave();
   clearTimeout(retryTimer);
   retryTimer = null;
   stopWatchStart();

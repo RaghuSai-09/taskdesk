@@ -133,7 +133,7 @@ async function fakeCloud(views) {
   };
 }
 
-function harness(cloud, { join = async () => true } = {}) {
+function harness(cloud, { join = async () => true, active } = {}) {
   const views = [];
   const opened = [];
   const joins = [];
@@ -150,6 +150,7 @@ function harness(cloud, { join = async () => true } = {}) {
     setTimer: (fn) => (timers.push(fn), timers.length),
     clearTimer: () => {},
     name: 'test-computer',
+    ...(active ? { active } : {}),
   });
   return { flow, views, opened, joins, timers, logs, last: () => views[views.length - 1], restore: () => (console.log = log) };
 }
@@ -200,7 +201,7 @@ test('a wrong state or a code without its verifier gets no token', async () => {
     const good = cloud.approve(h.opened[0]);
     const foreign = good.replace(/state=[^&]+/, `state=${'y'.repeat(43)}`);
     assert.equal(await h.flow.onLink(foreign), false);
-    assert.equal(h.last().step, 'start');
+    assert.equal(h.last().step, 'browser', 'the sign-in still waits for the real link');
     assert.match(h.last().error, /not from the sign-in this app started/);
     assert.equal(cloud.seen.length, 0, 'nothing sent for a foreign link');
     // The exchange itself refuses a verifier that does not match (another app caught the code).
@@ -294,4 +295,90 @@ test('the gates in the app: the start page shows the entry only with `cloud`, ma
   assert.match(main, /function cloudAction\(action\) \{\n  if \(!cloudOn\(\)\) return;/);
   assert.match(main, /function taskdeskCloudItems\(\) \{\n  if \(!cloudOn\(\)\) return \[\];/);
   assert.match(main, /ipcMain\.handle\('cloud:available', \(e\) => \(fromWizard\(e\) \? cloudOn\(\) : false\)\)/);
+});
+
+test('polling stops with the page: no timer while it is not shown, and pause keeps a waiting sign-in', async () => {
+  const sub = { plan: 'solo', status: 'active' };
+  const cloud = await fakeCloud([{ subscription: sub, server: { state: 'installing' }, join: null }]);
+  let shown = true;
+  const h = harness(cloud, { active: () => shown });
+  try {
+    h.flow.signIn();
+    const link = cloud.approve(h.opened[0]);
+    // The window closed while the browser was open: the sign-in still waits, and its link goes on.
+    h.flow.pause();
+    assert.equal(h.flow.waiting(), true);
+    await h.flow.onLink(link);
+    assert.equal(h.last().step, 'installing');
+    assert.equal(h.timers.length, 1);
+    // The page went away (window closed, or the wizard / Add Server took it): the next check sets no timer.
+    shown = false;
+    await h.timers[0]();
+    assert.equal(h.timers.length, 1, 'no polling without the page');
+    // pause() also makes an answer that was on its way change nothing.
+    shown = true;
+    const before = h.views.length;
+    const running = h.flow.retry();
+    h.flow.pause();
+    await running;
+    assert.equal(h.timers.length, 1);
+    assert.ok(h.views.length <= before + 1, 'no step after the pause');
+  } finally {
+    h.restore();
+    await cloud.close();
+  }
+});
+
+test('a stray or wrong link does not cancel a sign-in that waits; only an expired one ends it', async () => {
+  const cloud = await fakeCloud([{ subscription: null, server: null, join: null }]);
+  const h = harness(cloud);
+  try {
+    h.flow.signIn();
+    const good = cloud.approve(h.opened[0]);
+    assert.equal(await h.flow.onLink('taskdesk://cloud-signin?code=x&state=' + 'z'.repeat(43)), false);
+    assert.equal(await h.flow.onLink('taskdesk://cloud-signin'), false);
+    assert.equal(h.flow.waiting(), true, 'still waiting');
+    assert.equal(h.last().step, 'browser', 'the page stays on the browser step');
+    assert.match(h.last().error, /not from the sign-in this app started/);
+    // The real link still works.
+    assert.equal(await h.flow.onLink(good), true);
+    assert.equal(h.last().step, 'noplan');
+  } finally {
+    h.restore();
+    await cloud.close();
+  }
+  // Expired: the sign-in ends and the page goes back to Sign in.
+  let t = 1000;
+  const flow = cs.cloudFlow({ base: 'http://127.0.0.1:9', emit: () => {}, openExternal: () => {}, store: cs.tokenStore({ file: '/nonexistent/x', safeStorage: null }), join: async () => true, now: () => t, setTimer: () => 0, clearTimer: () => {} });
+  flow.signIn();
+  t += cs.PENDING_MS + 1;
+  assert.equal(await flow.onLink('taskdesk://cloud-signin?code=x&state=y'), false);
+  assert.equal(flow.waiting(), false);
+  assert.equal(flow.view().step, 'start');
+});
+
+test('while the join dialog is open, no second check and no second dialog', async () => {
+  const sub = { plan: 'solo', status: 'active' };
+  const cloud = await fakeCloud([{ subscription: sub, server: { state: 'ready' }, join: { code: JOIN, until: 1 } }]);
+  let answer;
+  const h = harness(cloud, { join: () => new Promise((r) => (answer = r)) });
+  try {
+    h.flow.signIn();
+    const signing = h.flow.onLink(cloud.approve(h.opened[0]));
+    while (!answer) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(h.last().step, 'join');
+    const polls = cloud.seen.filter((r) => r.url === '/api/desktop/server').length;
+    // File › Taskdesk Cloud again, and the page's Retry: nothing new.
+    h.flow.start();
+    await h.flow.retry();
+    assert.equal(h.joins.length, 1, 'one dialog');
+    assert.equal(cloud.seen.filter((r) => r.url === '/api/desktop/server').length, polls, 'no new check');
+    assert.equal(h.last().step, 'join');
+    answer(true);
+    await signing;
+    assert.equal(h.last().step, 'done');
+  } finally {
+    h.restore();
+    await cloud.close();
+  }
 });

@@ -249,6 +249,10 @@ function cloudFlow(deps) {
   let timer = null;
   let gen = 0;
   let openedAccount = false;
+  // The confirmJoin dialog is open: no second check (and no second dialog) until it is answered.
+  let joining = false;
+  // Polling only while the page is shown (main.cjs: the window and the cloud page); a closed page asks nothing.
+  const active = deps.active || (() => true);
   let m = { step: 'start', error: '' };
 
   const view = () => ({ ...m, signedIn: deps.store.has() });
@@ -260,6 +264,9 @@ function cloudFlow(deps) {
     if (timer) clearTimer(timer);
     timer = null;
   };
+  const poll = () => {
+    if (active()) timer = setTimer(() => check(), POLL_MS);
+  };
   const signedOut = (message) => {
     stopPoll();
     deps.store.clear();
@@ -268,6 +275,7 @@ function cloudFlow(deps) {
 
   /** Ask the cloud for the server once, act on it, and ask again while it is being made. */
   async function check() {
+    if (joining) return;
     const my = ++gen;
     stopPoll();
     const token = deps.store.read();
@@ -281,16 +289,20 @@ function cloudFlow(deps) {
       if (err && err.kind === 'signedout') return signedOut(err.message);
       // The network or the cloud: keep the step, say why, try again.
       set({ error: err?.message || String(err) });
-      timer = setTimer(() => check(), POLL_MS);
+      poll();
       return;
     }
     if (my !== gen) return;
     if (d.kind === 'join') {
       set({ step: 'join', error: '' });
       let ok = false;
+      joining = true;
       try {
         ok = await deps.join(d.code);
-      } catch {}
+      } catch {
+      } finally {
+        joining = false;
+      }
       if (my !== gen) return;
       return set({ step: ok ? 'done' : 'ready', error: '' });
     }
@@ -303,13 +315,18 @@ function cloudFlow(deps) {
     }
     set({ step: d.kind, ordered: !!d.ordered, error: '' });
     // Every state but "joined" changes by itself (a plan picked, the server made or fixed): ask again in a while.
-    if (d.kind !== 'joined') timer = setTimer(() => check(), POLL_MS);
+    if (d.kind !== 'joined') poll();
   }
 
   return {
     view,
     /** The page opened: signed in already → straight to the server; else the Sign in button. */
     start() {
+      // The join dialog is open: the page shows that, nothing else starts.
+      if (joining) {
+        m = { step: 'join', error: '' };
+        return void deps.emit(view());
+      }
       gen++;
       stopPoll();
       // A sign-in that still waits for the browser (the page was closed meanwhile) goes on.
@@ -345,9 +362,13 @@ function cloudFlow(deps) {
       try {
         got = checkLink(url, pending, now());
       } catch (err) {
-        // A stray link while nothing waits changes nothing on the page; one for a sign-in that waits says why.
-        if (pending) set({ step: 'start', error: err.message });
-        pending = null;
+        // A stray link while nothing waits changes nothing. A wrong or broken one while a sign-in waits only says why:
+        // the real link from the browser may still come. Only a sign-in that ran out ends here.
+        if (!pending) return false;
+        if (err.kind === 'expired') {
+          pending = null;
+          set({ step: 'start', error: err.message });
+        } else set({ error: err.message });
         return false;
       }
       const p = pending;
@@ -384,6 +405,11 @@ function cloudFlow(deps) {
       deps.store.clear();
       if (token) await signOut({ base: deps.base, fetchImpl, token });
       set({ step: 'start', error: '' });
+    },
+    /** The window closed: no polling; a sign-in that waits for the browser stays (its link opens the page again). */
+    pause() {
+      gen++;
+      stopPoll();
     },
     /** The person left the page: no polling, no pending sign-in (the token stays). */
     leave() {
