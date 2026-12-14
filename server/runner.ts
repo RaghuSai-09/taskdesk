@@ -93,7 +93,7 @@ import { Acp, Updates, agyBin, allowPermission, googleModels, bridgeServer, reje
 import { agentSpec, wrapperMode, antigravityModel, fullAccessCalls, lowReasoningCalls, modelCall, readOnlyCalls, resumeWay, sessionModels, traitCalls, withConfig, withInstructions, type AcpAgentSpec, type AcpCall, type AcpSession } from './acpagents.ts';
 import { acpSpawn, remember } from './acpprobe.ts';
 import { type Provider, KINDS, accountOf, agentKeyEnv, cannotRunText, claudeCannotRun, refusedModel, codexAccountEnv, agyRun, needsKey, providerStatus, providerModels, tierModelsFor, claudeEnv, claudeSettings, codexBin, codexCli, elsewhereProblem, engineOf, getProvider, runsElsewhere, listProviders, ownerSession, portableSession, readKey, readKeyFor, readSharedKeyFor, sharedSourceUser } from './providers.ts';
-import { LimitBook, byRoom, quotaText, resetsIn, roomOf, sameKindFirst, signedOutError } from './fallback.ts';
+import { LimitBook, byRoom, exhaustedUntil, quotaText, resetsIn, roomOf, sameKindFirst, signedOutError } from './fallback.ts';
 import { looksReady, smallAskProvider, subscriptionOf, subscriptionsFor } from './modelready.ts';
 import {
   type ChatEvent,
@@ -165,8 +165,42 @@ const TRANSIENT_RETRIES = 6;
 const transientTries = new Map<string, number>();
 /** Providers other than Claude that hit their quota, per person: a limited task skips them (fallback.ts). */
 const providerLimits = new LimitBook();
+/** Short-lived cooldown for providers whose live status reported 0 % room left, so exhausted accounts ahead in the
+ *  fallback order are not re-probed on every task or tick. Kept separate from `providerLimits` so UI reset times stay untouched. */
+const probeExhausted = new LimitBook();
 /** When a provider's runtime limit ends for this person (ms), or null when it is not limited. */
 export const providerLimitedUntil = (person: string | null | undefined, provider: string): number | null => providerLimits.until(person ?? null, provider);
+
+/**
+ * Records a live provider status check for `person`: caches exhausted usage windows in `probeExhausted`, clears it when
+ * the provider has room again, and immediately wakes waiting limited tasks of `person` if a ready subscription has room
+ * (instead of waiting for the 30 s `tick()` timer while the UI already offers "Continue on <provider>").
+ */
+export function noteProviderStatus(person: string | null | undefined, st: Provider & { ready: boolean; usage?: { pct: number; resetsAt?: number | null }[] }) {
+  const who = person ?? null;
+  if (!st.ready || st.kind === 'claude') return;
+  const until = exhaustedUntil(st.usage);
+  if (until !== null) {
+    probeExhausted.mark(who, st.id, until);
+    return;
+  }
+  probeExhausted.clear(who, st.id);
+  if (!subscriptionOf(st, who)) return;
+  if (isServer() && !autoSwitchOn()) return;
+  const waiting = listTasks().some(
+    (t) =>
+      t.pending === 'limit' &&
+      t.status !== 'archived' &&
+      !t.incognito &&
+      !t.limitLogin &&
+      !running.has(t.id) &&
+      !transientTries.has(t.id) &&
+      !fallbackChecking.has(t.id) &&
+      (t.owner ?? null) === who &&
+      (t.provider || 'claude') !== st.id,
+  );
+  if (waiting) void resumeOnFallback();
+}
 
 /** Can a new turn of this person run on Claude now? Server: a usable account. Mac: a login whose limit is not hit. */
 function claudeReadyFor(person: string | null): boolean {
@@ -209,15 +243,16 @@ async function pickSubscription(task: Task, except: string | null): Promise<Prov
   if (task.incognito) return null;
   const person = task.owner ?? null;
   const ok = (p: Provider) => {
-    if (p.id === except || (task.providerRetryAt?.[p.id] ?? 0) > Date.now() || providerLimits.limited(person, p.id)) return false;
+    if (p.id === except || (task.providerRetryAt?.[p.id] ?? 0) > Date.now() || providerLimits.limited(person, p.id) || probeExhausted.limited(person, p.id)) return false;
     if (!fitsPlace(p, task)) return false;
     if (isMultiplayer() && !can(engineOf(p), 'sharedServer')) return false;
     return p.kind === 'claude' ? claudeReadyFor(person) : looksReady(p, person);
   };
   let subs = subscriptionsFor(person).filter(ok);
+  if (!subs.length) return null;
   const status = new Map<string, Promise<Awaited<ReturnType<typeof providerStatus>> | null>>();
-  const statusOf = (p: Provider) => {
-    if (!status.has(p.id)) status.set(p.id, orElse(providerStatus(p, person), 40_000, null));
+  const statusOf = (p: Provider, fresh = false) => {
+    if (fresh || !status.has(p.id)) status.set(p.id, orElse(providerStatus(p, person), 40_000, null));
     return status.get(p.id)!;
   };
   if (getSettings(person).fallback.by === 'room' && subs.length > 1) {
@@ -227,10 +262,40 @@ async function pickSubscription(task: Task, except: string | null): Promise<Prov
   }
   // Another account of the same agent first (Codex, Antigravity), as Claude moves to its next account.
   if (except) subs = sameKindFirst(subs, getProvider(except).kind);
+  if (subs[0]?.kind === 'claude') return subs[0];
+  // Probe all non-Claude candidates in parallel so exhausted accounts ahead in the order do not delay a ready fallback.
+  for (const p of subs) if (p.kind !== 'claude') void statusOf(p);
+  const failed: Provider[] = [];
   for (const p of subs) {
     if (p.kind === 'claude') return p;
     const st = await statusOf(p);
-    if (st?.ready && roomOf(st.usage) !== 0) return p;
+    if (st?.ready) {
+      const until = exhaustedUntil(st.usage);
+      if (until !== null) {
+        probeExhausted.mark(person, p.id, until);
+        continue;
+      }
+      probeExhausted.clear(person, p.id);
+      return p;
+    }
+    failed.push(p);
+  }
+  // A live probe can fail transiently under load (e.g. concurrent CLI checks). Retry failed candidates once in parallel
+  // before parking the task on the limit banner.
+  if (failed.length) {
+    for (const p of failed) void statusOf(p, true);
+    for (const p of failed) {
+      const st = await statusOf(p);
+      if (st?.ready) {
+        const until = exhaustedUntil(st.usage);
+        if (until !== null) {
+          probeExhausted.mark(person, p.id, until);
+          continue;
+        }
+        probeExhausted.clear(person, p.id);
+        return p;
+      }
+    }
   }
   return null;
 }
@@ -250,8 +315,19 @@ async function modelOn(to: Provider, task: Task): Promise<string> {
 /** Where a task that moves because of a limit goes back to: the subscription it was on first (kept across hops); none
  *  when it moves back there now. */
 function backOf(task: Task, from: Provider, to: Provider, until?: number): Task['limitFrom'] {
-  const first = task.limitFrom ?? (subscriptionOf(from, task.owner ?? null) ? { provider: from.id, model: task.model, ...(until ? { until } : {}) } : null);
+  // The task's model belongs to `from` only while the task is still on it: one that moved meanwhile (returnFromLimit
+  // while a limited turn ended) holds the other provider's model, and Codex then got a Claude model on every return.
+  const model = (task.provider || 'claude') === from.id ? task.model : fitModel(from, '');
+  const first = task.limitFrom ?? (subscriptionOf(from, task.owner ?? null) ? { provider: from.id, model, ...(until ? { until } : {}) } : null);
   return first && first.provider !== to.id ? first : null;
+}
+
+/** A model that `p` can run: a Claude model kept for Codex or Antigravity (an older limit race stored one) becomes the
+ *  provider's default, else every turn there fails and the task bounces between providers. */
+export function fitModel(p: Provider, model: string): string {
+  const engine = engineOf(p);
+  if ((engine === 'codex' || engine === 'antigravity') && /^(claude-|opus$|sonnet$|haiku$|fable$)/i.test(model)) return p.models[0] ?? KINDS[p.kind].models[0] ?? '';
+  return model;
 }
 
 /** The Claude Code process ended without a reason we know (a bare "exited with code 1": a crash, an OOM kill, a cut
@@ -1022,17 +1098,33 @@ function summarizeInput(name: string, input: Record<string, unknown>): string {
   return json.length > 160 ? `${json.slice(0, 157)}…` : json;
 }
 
+/** Lines one edit adds and removes, as git counts them. Agents send a few unchanged lines with old_string to find the
+ *  place; those are not changes. A line counts as unchanged when both texts share it whole: at the start up to its
+ *  newline, or at the end after one ("a" -> "a\nb" may sit inside a longer line, so it stays -1 +2). */
+function editStats(before: unknown, after: unknown): { added: number; removed: number } {
+  // Each line with its newline: "x\ny" -> ["x\n", "y"]; a final newline starts no line (as lineCount).
+  const lines = (t: unknown) => (typeof t === 'string' ? t.match(/[^\n]*\n|[^\n]+$/g) ?? [] : []);
+  const a = lines(before);
+  const b = lines(after);
+  let head = 0;
+  while (head < a.length && head < b.length && a[head] === b[head] && a[head].endsWith('\n')) head++;
+  let tail = 0;
+  while (tail < a.length - head && tail < b.length - head && a.length - 1 - tail > 0 && b.length - 1 - tail > 0 && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  return { added: b.length - head - tail, removed: a.length - head - tail };
+}
+
 /** Lines added and removed, and the file, for edits: the chat shows "+12 −3" like Claude Code. */
 export function toolStats(name: string, input: Record<string, unknown>): { file?: string; added?: number; removed?: number } {
   const file = typeof input.file_path === 'string' ? input.file_path : typeof input.notebook_path === 'string' ? input.notebook_path : undefined;
   if (name === 'Write') return { file, added: lineCount(input.content), removed: 0 };
-  if (name === 'Edit') return { file, added: lineCount(input.new_string), removed: lineCount(input.old_string) };
+  if (name === 'Edit') return { file, ...editStats(input.old_string, input.new_string) };
   if (name === 'MultiEdit' && Array.isArray(input.edits)) {
     let added = 0;
     let removed = 0;
     for (const e of input.edits as Record<string, unknown>[]) {
-      added += lineCount(e.new_string);
-      removed += lineCount(e.old_string);
+      const n = editStats(e.old_string, e.new_string);
+      added += n.added;
+      removed += n.removed;
     }
     return { file, added, removed };
   }
@@ -2364,7 +2456,26 @@ export function codexStreamFailure(outcome: Pick<TurnOutcome, 'error' | 'limit'>
 export function codexExitFailure(outcome: Pick<TurnOutcome, 'error' | 'limit' | 'codexSignedOut'>, exit: string, provider: Provider, name: string): string | null {
   if (outcome.limit) return null;
   if (outcome.codexSignedOut || CODEX_SIGNED_OUT.test(outcome.error ?? '') || CODEX_SIGNED_OUT.test(exit)) return codexSignedOut(provider, name);
-  return outcome.error || exit;
+  return outcome.error || codexExitText(exit);
+}
+
+/** Codex's stderr lines that never name why it exited: its stdin banner and its own log lines below ERROR
+ *  ("2026-01-01T00:00:00.000000Z  WARN codex_mcp_startup: MCP server unavailable …"; a connector that did not start
+ *  is no reason for the exit). */
+const CODEX_NOISE = /^(Reading prompt from stdin\.*|\d{4}-\d\d-\d\dT[\d:.]+Z?\s+(WARN|INFO|DEBUG|TRACE)\b.*)$/;
+
+/** The exit of a Codex turn that sent no failure of its own: its stderr without the noise, or a plain sentence when
+ *  nothing is left (the error card then showed only the banner and unrelated connector warnings). */
+export function codexExitText(exit: string): string {
+  const m = /^Codex Exec exited with code (\d+):/.exec(exit);
+  if (!m) return exit;
+  const rest = exit
+    .slice(m[0].length)
+    .replace(/\x1b\[[0-9;]*m/g, '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l && !CODEX_NOISE.test(l));
+  return rest.length ? `Codex Exec exited with code ${m[1]}: ${rest.join('\n')}` : `Codex stopped (exit code ${m[1]}) without saying why. Send the message again to go on.`;
 }
 
 /** Antigravity without a Google sign-in for the task's owner (the turn runs as the owner, so it is their sign-in). */
@@ -4018,12 +4129,22 @@ async function settleTurn(taskId: string, run: Run) {
     const until = outcome.limit.resetsAt ?? Date.now() + 3_600_000;
     // The Mac has one Claude login: it is out until the reset.
     if (claudeHit && !isServer()) providerLimits.mark(owner, 'claude', until);
+    let triedFallback = false;
     if (!claudeHit || !claudeReadyFor(owner)) {
+      triedFallback = true;
       if (from.kind !== 'claude') providerLimits.mark(owner, from.id, until);
       const to = transientFallback ?? await pickSubscription(task, from.id);
       if (newerStarted(taskId, run)) return;
+      const cur = getTask(taskId) ?? task;
+      // Moved back to its own provider while this limited turn ended (returnFromLimit): it goes on there, no move.
+      if ((cur.provider || 'claude') !== from.id && cur.status !== 'archived') {
+        const here = getProvider(cur.provider);
+        const text = `${from.name} ran out of quota (${outcome.limit.text.replace(/\.?$/, '')}). This task is back on ${here.name}. Continue where you stopped.`;
+        addEvent(taskId, { kind: 'user', text, by: 'system', mode: 'continue' });
+        await runTurn(cur, text, 'continue', 'system');
+        return;
+      }
       if (to) {
-        const cur = getTask(taskId) ?? task;
         const model = await modelOn(to, cur);
         const back = backOf(cur, from, to, from.kind === 'claude' && !isServer() ? until : undefined);
         updateTask(taskId, { provider: to.id === 'claude' ? undefined : to.id, model, limitResetsAt: null, limitFrom: back ?? null });
@@ -4043,7 +4164,12 @@ async function settleTurn(taskId: string, run: Run) {
     addEvent(taskId, { kind: 'status', text: noModel ? outcome.limit.text : `${outcome.limit.text} Switch the account or provider (⇧A) to go on.` });
     updateTask(taskId, { status: 'input', pending: 'limit', limitResetsAt: outcome.limit.resetsAt, limitLogin: loginFailed && !noModel, limitNoModel: noModel, limitSignedOut: !!outcome.limit.signedOut && !noModel });
     run.keepFresh = true;
-    if (onServerClaude && !outcome.limit.partial) resumeOnServerAccount();
+    if (onServerClaude && !outcome.limit.partial) {
+      resumeOnServerAccount();
+      // If claudeReadyFor(owner) flipped false between the check above and resumeOnServerAccount(), move to a fallback
+      // subscription right away instead of waiting for the 30 s tick().
+      if (!triedFallback && getTask(taskId)?.pending === 'limit' && !running.has(taskId) && !claudeReadyFor(owner)) void resumeOnFallback();
+    }
     return;
   }
   if (outcome.error && task.place === MAC_PLACE && macWentAway(outcome.error, macConnected(task.owner ?? null)) && waitForMac(taskId, task.owner ?? null)) return;
@@ -5775,7 +5901,7 @@ export function returnFromLimit(): number {
     const room = back.kind === 'claude' ? (isServer() ? claudeReadyFor(owner) : !!(t.limitFrom.until && Date.now() >= t.limitFrom.until)) : !providerLimits.limited(owner, back.id) && looksReady(back, owner);
     if (!room) continue;
     // updateTask can change `t` in place: read the model before limitFrom is cleared.
-    const model = t.limitFrom.model;
+    const model = fitModel(back, t.limitFrom.model);
     updateTask(t.id, { provider: back.id === 'claude' ? undefined : back.id, model, limitFrom: null });
     activity(t.id, 'provider', `Back on ${back.name}${model ? ` (${model})` : ''}: it has room again`);
     // It waited for a limit on the other provider too: it goes on now.
