@@ -64,6 +64,7 @@ if [ "$mode" = pty ]; then
   mkdir -p "$L/$user"; HOME="$L/$user" exec /bin/bash "$@"
 fi
 if [ "$mode" = codex ]; then
+  case "$*" in *"mcp list --json") echo '[]'; exit 0;; esac
   case "$*" in *"login status")
     if [ -e "$L/fail-login-once" ]; then rm -f "$L/fail-login-once"; exit 1; fi
     echo "Logged in using ChatGPT"; exit 0;;
@@ -1031,6 +1032,16 @@ test('agent tools: the owner\'s Ctx, names in descriptions, in-process API calls
   assert.equal(bad.isError, true);
 });
 
+test('list_tasks: a reminder on the owner\'s clock, as agents write it, not a UTC time that reads as theirs', async () => {
+  const task = ownTask('kim');
+  settings.asPerson('kim', () => settings.saveSettings({ timeZone: 'America/Los_Angeles' }));
+  store.updateTask(task.id, { remindAt: Date.parse('2026-12-15T01:00:00Z') }); // 17:00 on 14 Dec in Los Angeles
+  const tools = taskdeskTools(task.id, () => ({ ask: null, done: null }));
+  const list = await tools.find((t) => t.name === 'list_tasks')!.handler({ query: task.id });
+  assert.match(list.content[0].text as string, /· reminder Mon 14 Dec, 17:00$/m);
+  settings.asPerson('kim', () => settings.saveSettings({ timeZone: null }));
+});
+
 test('an agent starts no task itself: propose_split puts a card in the owner\'s task', async () => {
   const parent = ownTask('kim');
   const tools = taskdeskTools(parent.id, () => ({ ask: null, done: null }));
@@ -1674,4 +1685,18 @@ test('instant fallback: transient probe failure is retried once and noteProvider
     else process.env.TASKDESK_SECRETS_DIR = beforeSecrets;
     accounts.accountWorked('test');
   }
+});
+
+test('Codex leaves out the connectors the person\'s own Codex loads, listed once per session', async () => {
+  const { codexConnectors, cachedServerNames } = await import('./runner.ts');
+  // Given: the person's Codex loads playwright and names Taskdesk's own servers too.
+  const own = new Set(['playwright', 'connectors', 'taskdesk']);
+  // Then: playwright stays theirs, Taskdesk's own always go in; without a list, all go in.
+  assert.deepEqual(codexConnectors(['connectors', 'playwright', 'github', 'browser'], own), ['connectors', 'github', 'browser']);
+  assert.deepEqual(codexConnectors(['playwright'], null), ['playwright']);
+  // And: the list read before the first turn holds for that session, not for a new one.
+  const cache = new Map([['t1', { session: undefined as string | undefined, names: own }]]);
+  assert.equal(cachedServerNames(cache, 't1', 's1'), own);
+  assert.equal(cachedServerNames(cache, 't1', 's1'), own);
+  assert.equal(cachedServerNames(cache, 't1', 's2'), undefined);
 });

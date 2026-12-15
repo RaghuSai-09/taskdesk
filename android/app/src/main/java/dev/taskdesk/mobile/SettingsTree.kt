@@ -112,10 +112,16 @@ object SettingsTree {
         const val LIVE_TEXT = "Live text"
         const val DICTIONARY = "Your dictionary"
         const val SNIPPETS = "Your snippets"
+        const val ADVANCED = "Advanced"
+        const val SKIP_SILENCE = "Skip silence"
+        const val REMOVE_FILLERS = "Remove filler words"
+        const val CLEANUP = "Clean up transcripts"
+        const val CLEANUP_MODEL = "Clean-up model"
         val groups = listOf(
             Group("", listOf(VOICE_INPUT, TRANSCRIBE_WITH, TEST, LANGUAGES, LIVE_TEXT)),
             Group(DICTIONARY, emptyList()),
             Group(SNIPPETS, emptyList()),
+            Group(ADVANCED, listOf(SKIP_SILENCE, REMOVE_FILLERS, CLEANUP, CLEANUP_MODEL)),
         )
     }
 
@@ -372,14 +378,14 @@ object SettingsTree {
         const val LIVE_VIEW = "Live view"
         const val EXITS = "Network exit per site"
         const val SIGN_OUT = "Sign out after each task"
+        // On the child pages Network exit per site and Sign out after each task (not in the spec).
         const val ADD_SITE = "Add a site"
         const val YOUR_CHROME = "Your Chrome"
         const val RETRY_ON_COMPUTER = "Retry failed browser steps on my computer"
         // On the child page Network exit per site (not in the spec, like the web's `browser-sites`).
         const val ALL_OTHER = "All other sites"
         val groups = listOf(
-            Group("", listOf(LIVE_VIEW, EXITS)),
-            Group(SIGN_OUT, listOf(ADD_SITE)),
+            Group("", listOf(LIVE_VIEW, EXITS, SIGN_OUT)),
             Group(YOUR_CHROME, listOf(YOUR_CHROME, RETRY_ON_COMPUTER)),
         )
     }

@@ -174,6 +174,10 @@ export const DE_CHAT: Record<string, string> = {
   'from Coordinator': 'vom Koordinator',
   'question only': 'nur Frage',
   "Show the agent's answer": 'Antwort des Agenten zeigen',
+  "Show 1 earlier item": '1 früheren Eintrag zeigen',
+  "Show {n} earlier items": '{n} frühere Einträge zeigen',
+  "Show earlier items": 'Frühere Einträge zeigen',
+  "Scrolling up shows them too": 'Hochscrollen zeigt sie auch',
   '1 reply': '1 Antwort',
   '{n} replies': '{n} Antworten',
   'Shown now; it reaches the server in the background': 'Wird schon angezeigt; erreicht den Server im Hintergrund',
@@ -220,8 +224,6 @@ export const DE_CHAT: Record<string, string> = {
   'Hide details': 'Details ausblenden',
   'Details: folder, model, files': 'Details: Ordner, Modell, Dateien',
   'Terminal in the task folder': 'Terminal im Ordner der Aufgabe',
-  'Open in {cli}': 'In {cli} öffnen',
-  'stops the background run': 'stoppt den Lauf im Hintergrund',
   'More actions': 'Weitere Aktionen',
 
   // Usage limit banner

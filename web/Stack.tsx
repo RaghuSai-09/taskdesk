@@ -15,6 +15,7 @@ import { useT } from "./i18n.ts";
 import { safeHref } from "./links.ts";
 import { history as undoHistory, record } from "./undo.ts";
 import { inOverlay, isTyping } from "./typing.ts";
+import { useOwns } from "./chatowner.ts";
 import { flashNote } from "./shot.ts";
 import { ariaKeys, modKey } from "./keys.ts";
 import { stepOf, stepText } from "./keymap.ts";
@@ -150,9 +151,10 @@ export function StackDock({ task, stack, onUndo }: { task: Task; stack: StackEv;
     if (!o) return;
     sending.current.add(card.id);
     // The next card shows at once; a refused pick brings this one back with the reason. After the last one the card
-    // says the answers go to the agent.
-    const next = nextAfter(stack, skipped, card.id);
-    const last = !next || next === card.id;
+    // says the answers go to the agent. Cards whose pick is still on its way count as done, so a quick second pick
+    // never jumps back to them.
+    const next = nextAfter(stack, [...skipped, ...sending.current], card.id);
+    const last = !next || next === card.id || sending.current.has(next);
     if (last) setFinishing("sending");
     go(last ? null : next);
     setSkipped((s) => s.filter((x) => x !== card.id));
@@ -206,14 +208,15 @@ export function StackDock({ task, stack, onUndo }: { task: Task; stack: StackEv;
   const keys = useRef({ pick, navigate, toggleComment, closeComment, commentOpen, plain: () => setPlain((v) => !v) });
   keys.current = { pick, navigate, toggleComment, closeComment, commentOpen, plain: () => setPlain((v) => !v) };
   useExplainKey(!overview && !!card, (k) => card && k < card.options.length && setAsking(k));
+  const mine = useOwns();
   useEffect(() => {
     const num = (e: Event) => {
-      if (!overview) void keys.current.pick((e as CustomEvent<number>).detail - 1);
+      if (!overview && mine()) void keys.current.pick((e as CustomEvent<number>).detail - 1);
     };
     const hasVisibleDialog = () =>
       Array.from(document.querySelectorAll("[role=dialog]")).some((el) => !el.closest("[hidden]") && el.getClientRects().length > 0);
     const letters = (e: KeyboardEvent) => {
-      if (overview || finishing || !root.current?.getClientRects().length || e.defaultPrevented || e.isComposing || hasVisibleDialog()) return;
+      if (overview || finishing || !mine() || !root.current?.getClientRects().length || e.defaultPrevented || e.isComposing || hasVisibleDialog()) return;
       if (modKey(e) && !(e.metaKey && e.ctrlKey)) {
         const step = stepOf(e);
         if (step && stepText(step) === STACK_INSTRUCTIONS_KEY) {
@@ -260,7 +263,7 @@ export function StackDock({ task, stack, onUndo }: { task: Task; stack: StackEv;
       </div>
       {overview ? (
         <Overview stack={stack} onGo={(id) => (setOverview(false), go(id))} />
-      ) : finishing ? (
+      ) : finishing && at === null ? (
         <div className="stack-empty stack-finishing" role="status" aria-live="polite">
           {finishing === "sending" ? (
             <Shimmer>{tr("All decided. Sending your answers to the agent…")}</Shimmer>
@@ -358,7 +361,7 @@ export function StackDock({ task, stack, onUndo }: { task: Task; stack: StackEv;
                   <button
                     type="button"
                     className={`dock-opt${k === 0 ? " first" : ""}`}
-                    disabled={!can || sendingComment}
+                    disabled={!can || sendingComment || !!finishing}
                     onClick={() => void pick(k)}
                     aria-keyshortcuts={ariaKeys(k < 9 && k + 1)}
                   >
